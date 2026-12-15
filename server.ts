@@ -154,6 +154,8 @@ async function startServer() {
       contentSecurityPolicy: false,
       crossOriginEmbedderPolicy: false,
       crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
       xFrameOptions: false,
     })
   );
@@ -1539,9 +1541,33 @@ Reglas obligatorias:
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(ROOT_DIR, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (
+            normalized.endsWith('/index.html') ||
+            normalized.endsWith('/sw.js') ||
+            normalized.endsWith('/manifest.webmanifest') ||
+            /\/workbox-[^/]+\.js$/.test(normalized)
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
+    app.get('*', (req, res) => {
+      if (
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/api/') ||
+        /\.(js|mjs|css|png|jpg|jpeg|svg|ico|webp|woff2?|webmanifest|json)$/i.test(req.path)
+      ) {
+        return res.status(404).end();
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      return res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 

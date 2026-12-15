@@ -1,0 +1,62 @@
+2026-12-15T12:28:41.087901523Z ==> Downloading cache...
+2026-12-15T12:28:41.090963299Z ==> Cloning from https://github.com/unibend/agenda-uneti
+2026-12-15T12:28:41.540319368Z ==> Checking out commit 91f9bd9b2e82561fdad9c813577a14a3eee0d044 in branch main
+2026-12-15T12:28:48.422878107Z ==> Downloaded and extracted 127 MiB cache in 7s.
+2026-12-15T12:28:49.52426582Z ==> Using Node.js version 24.24.0 (default)
+2026-12-15T12:28:49.52428198Z ==> Docs on specifying a Node.js version: https://render.com/docs/node-version
+2026-12-15T12:28:49.563282138Z ==> Using Bun version 1.4.5 (default)
+2026-12-15T12:28:49.563291306Z ==> Docs on specifying a Bun version: https://render.com/docs/bun-version
+2026-12-15T12:28:49.578910169Z ==> Running build command 'bun install --frozen-lockfile && bun run build'...
+2026-12-15T12:28:49.636785423Z bun install v1.4.5 (a7733435c)
+2026-12-15T12:28:49.650563904Z 
+2026-12-15T12:28:49.650574164Z Checked 622 installs across 759 packages (no changes) [14.00ms]
+2026-12-15T12:28:49.67988064Z $ vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs
+2026-12-15T12:28:49.917005165Z (!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+2026-12-15T12:28:49.917021518Z   - `__dirname` (vite.config.ts:104:40). Use `import.meta.dirname` instead
+2026-12-15T12:28:49.917023311Z Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+2026-12-15T12:28:49.945427988Z vite v8.4.2 building client environment for production...
+2026-12-15T12:28:49.955134264Z transforming...
+2026-12-15T12:28:50.153305991Z ✓ 1695 modules transformed.
+2026-12-15T12:28:50.198914017Z rendering chunks...
+2026-12-15T12:28:50.395094502Z computing gzip size...
+2026-12-15T12:28:50.410032755Z dist/manifest.webmanifest                            0.56 kB
+2026-12-15T12:28:50.410042376Z dist/index.html                                      2.08 kB │ gzip:   0.93 kB
+2026-12-15T12:28:50.410043919Z dist/assets/pdf.worker.min-CIqJB0yW.mjs          1,271.91 kB
+2026-12-15T12:28:50.410045409Z dist/assets/index-DwpTbKfs.css                      27.06 kB │ gzip:   6.20 kB
+2026-12-15T12:28:50.410046899Z dist/assets/workbox-window.prod.es5-Bd17z0YL.js      5.65 kB │ gzip:   2.20 kB
+2026-12-15T12:28:50.410048549Z dist/assets/index-Dt_1o5Mt.js                    1,076.90 kB │ gzip: 310.71 kB
+2026-12-15T12:28:50.41004986Z 
+2026-12-15T12:28:50.410601626Z [plugin builtin:vite-reporter] 
+2026-12-15T12:28:50.410605665Z (!) Some chunks are larger than 500 kB after minification. Consider:
+2026-12-15T12:28:50.410607577Z - Using dynamic import() to code-split the application
+2026-12-15T12:28:50.410609253Z - Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+2026-12-15T12:28:50.410611074Z - Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+2026-12-15T12:28:50.411028827Z ✓ built in 464ms
+2026-12-15T12:28:51.973607209Z 
+2026-12-15T12:28:51.973614668Z PWA v2.0.0
+2026-12-15T12:28:51.97361663Z mode      generateSW
+2026-12-15T12:28:51.973618517Z precache  15 entries (1098.11 KiB)
+2026-12-15T12:28:51.973620071Z files generated
+2026-12-15T12:28:51.973621398Z   dist/sw.js
+2026-12-15T12:28:51.973623186Z   dist/workbox-835c8c05.js
+2026-12-15T12:28:52.05799481Z 
+2026-12-15T12:28:52.05801293Z   dist-server/server.mjs  189.6kb
+2026-12-15T12:28:52.0580146Z 
+2026-12-15T12:28:52.058016329Z ⚡ Done in 9ms
+2026-12-15T12:28:53.345557729Z ==> Uploading build...
+2026-12-15T12:29:00.119187134Z ==> Uploaded in 4.7s. Compression took 2.1s
+2026-12-15T12:29:00.121744467Z ==> Build successful 🎉
+2026-12-15T12:29:01.770808189Z ==> Deploying...
+2026-12-15T12:29:01.902926502Z ==> Setting WEB_CONCURRENCY=1 by default, based on available CPUs in the instance
+2026-12-15T12:29:28.94420952Z ==> Running 'bun run start:prod'
+2026-12-15T12:29:29.809970053Z $ NODE_ENV=production node dist-server/server.mjs
+2026-12-15T12:29:38.328381304Z [mongo] Conexión no disponible: 40ED634704750000:error:0A000438:SSL routines:ssl3_read_bytes:tlsv1 alert internal error:../deps/openssl/openssl/ssl/record/rec_layer_s3.c:918:SSL alert number 80
+2026-12-15T12:29:38.328395885Z 
+2026-12-15T12:29:38.333107007Z UNETI Tracker V2.0.0 escuchando en http://localhost:10000
+2026-12-15T12:29:43.522317396Z ==> Your service is live 🎉
+2026-12-15T12:29:43.75558227Z ==> 
+2026-12-15T12:29:43.758696795Z ==> ///////////////////////////////////////////////////////////
+2026-12-15T12:29:43.761404189Z ==> 
+2026-12-15T12:29:43.763725082Z ==> Available at your primary URL https://agenda-uneti.onrender.com
+2026-12-15T12:29:43.767089224Z ==> 
+2026-12-15T12:29:43.799007964Z ==> ///////////////////////////////////////////////////////////

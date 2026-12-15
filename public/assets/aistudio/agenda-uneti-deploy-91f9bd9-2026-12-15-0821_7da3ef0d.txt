@@ -1,0 +1,132 @@
+2026-12-15T12:21:39.574339043Z ==> Cloning from https://github.com/unibend/agenda-uneti
+2026-12-15T12:21:40.008831793Z ==> Checking out commit 91f9bd9b2e82561fdad9c813577a14a3eee0d044 in branch main
+2026-12-15T12:21:41.332593249Z ==> Using Node.js version 24.24.0 (default)
+2026-12-15T12:21:41.332607202Z ==> Docs on specifying a Node.js version: https://render.com/docs/node-version
+2026-12-15T12:21:41.370848483Z ==> Using Bun version 1.4.5 (default)
+2026-12-15T12:21:41.370855203Z ==> Docs on specifying a Bun version: https://render.com/docs/bun-version
+2026-12-15T12:21:41.385610629Z ==> Running build command 'bun install --frozen-lockfile && bun run build'...
+2026-12-15T12:21:41.443841343Z bun install v1.4.5 (a7733435c)
+2026-12-15T12:21:42.754900667Z 
+2026-12-15T12:21:42.754913902Z + @types/express@4.17.25
+2026-12-15T12:21:42.754916063Z + @types/node@22.20.7
+2026-12-15T12:21:42.75491749Z + @types/pdfkit@0.17.7
+2026-12-15T12:21:42.754918733Z + @types/react@19.3.3
+2026-12-15T12:21:42.754920538Z + @types/react-dom@19.3.0
+2026-12-15T12:21:42.754921876Z + autoprefixer@10.7.1
+2026-12-15T12:21:42.754923268Z + esbuild@0.25.12
+2026-12-15T12:21:42.754924631Z + pdfkit@0.21.0
+2026-12-15T12:21:42.754926273Z + tailwindcss@4.3.5
+2026-12-15T12:21:42.754927688Z + tsx@4.23.15
+2026-12-15T12:21:42.754929084Z + typescript@7.0.2
+2026-12-15T12:21:42.754930299Z + vite-plugin-pwa@2.0.0
+2026-12-15T12:21:42.754931607Z + @google/genai@3.8.0
+2026-12-15T12:21:42.75493277Z + @tailwindcss/vite@4.3.5
+2026-12-15T12:21:42.754934011Z + @types/cors@2.8.19
+2026-12-15T12:21:42.754935209Z + @types/multer@2.3.0
+2026-12-15T12:21:42.754939471Z + @vitejs/plugin-react@6.3.1
+2026-12-15T12:21:42.754940796Z + cors@2.8.6
+2026-12-15T12:21:42.754942018Z + dotenv@17.4.2
+2026-12-15T12:21:42.754943204Z + express@4.22.3
+2026-12-15T12:21:42.754944482Z + firebase@13.5.0
+2026-12-15T12:21:42.754945681Z + helmet@9.0.0
+2026-12-15T12:21:42.754946966Z + jose@6.3.1
+2026-12-15T12:21:42.754948312Z + jszip@3.10.2
+2026-12-15T12:21:42.754949518Z + lucide-react@0.546.0
+2026-12-15T12:21:42.754950724Z + mongodb@7.10.0
+2026-12-15T12:21:42.754951922Z + motion@12.43.0
+2026-12-15T12:21:42.754953133Z + multer@2.5.0
+2026-12-15T12:21:42.754954309Z + pdfjs-dist@6.5.438
+2026-12-15T12:21:42.754955509Z + react@19.3.1
+2026-12-15T12:21:42.754956859Z + react-dom@19.3.1
+2026-12-15T12:21:42.754958084Z + vite@8.4.2
+2026-12-15T12:21:42.754959199Z 
+2026-12-15T12:21:42.754962087Z 612 packages installed [1312.00ms]
+2026-12-15T12:21:42.754963216Z 
+2026-12-15T12:21:42.754964798Z Blocked 2 postinstalls. Run `bun pm untrusted` for details.
+2026-12-15T12:21:42.787367436Z $ vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs
+2026-12-15T12:21:43.033492728Z (!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+2026-12-15T12:21:43.033504425Z   - `__dirname` (vite.config.ts:104:40). Use `import.meta.dirname` instead
+2026-12-15T12:21:43.033506619Z Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+2026-12-15T12:21:43.060667267Z vite v8.4.2 building client environment for production...
+2026-12-15T12:21:43.070603416Z transforming...
+2026-12-15T12:21:43.241991368Z ✓ 1695 modules transformed.
+2026-12-15T12:21:43.295885651Z rendering chunks...
+2026-12-15T12:21:43.515480453Z computing gzip size...
+2026-12-15T12:21:43.531122378Z dist/manifest.webmanifest                            0.56 kB
+2026-12-15T12:21:43.531133743Z dist/index.html                                      2.08 kB │ gzip:   0.93 kB
+2026-12-15T12:21:43.531135711Z dist/assets/pdf.worker.min-CIqJB0yW.mjs          1,271.91 kB
+2026-12-15T12:21:43.531137235Z dist/assets/index-DwpTbKfs.css                      27.06 kB │ gzip:   6.20 kB
+2026-12-15T12:21:43.531138651Z dist/assets/workbox-window.prod.es5-Bd17z0YL.js      5.65 kB │ gzip:   2.20 kB
+2026-12-15T12:21:43.531140071Z dist/assets/index-Dt_1o5Mt.js                    1,076.90 kB │ gzip: 310.71 kB
+2026-12-15T12:21:43.531141282Z 
+2026-12-15T12:21:43.531704596Z [plugin builtin:vite-reporter] 
+2026-12-15T12:21:43.531706982Z (!) Some chunks are larger than 500 kB after minification. Consider:
+2026-12-15T12:21:43.531708763Z - Using dynamic import() to code-split the application
+2026-12-15T12:21:43.531711083Z - Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+2026-12-15T12:21:43.531712497Z - Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+2026-12-15T12:21:43.532159234Z ✓ built in 471ms
+2026-12-15T12:21:45.068733374Z 
+2026-12-15T12:21:45.068754175Z PWA v2.0.0
+2026-12-15T12:21:45.068756515Z mode      generateSW
+2026-12-15T12:21:45.068758329Z precache  15 entries (1098.11 KiB)
+2026-12-15T12:21:45.068759848Z files generated
+2026-12-15T12:21:45.068761547Z   dist/sw.js
+2026-12-15T12:21:45.068763268Z   dist/workbox-835c8c05.js
+2026-12-15T12:21:45.159545258Z 
+2026-12-15T12:21:45.159561191Z   dist-server/server.mjs  189.6kb
+2026-12-15T12:21:45.159563381Z 
+2026-12-15T12:21:45.159565317Z ⚡ Done in 9ms
+2026-12-15T12:21:46.314516158Z ==> Uploading build...
+2026-12-15T12:21:53.140417299Z ==> Uploaded in 4.6s. Compression took 2.2s
+2026-12-15T12:21:53.142805223Z ==> Build successful 🎉
+2026-12-15T12:21:54.748538575Z ==> Deploying...
+2026-12-15T12:21:54.924568536Z ==> Setting WEB_CONCURRENCY=1 by default, based on available CPUs in the instance
+2026-12-15T12:22:08.721754943Z ==> Running 'bun run start'
+2026-12-15T12:22:08.964024648Z $ node server.ts
+2026-12-15T12:22:10.120053776Z node:internal/modules/esm/resolve:272
+2026-12-15T12:22:10.120081867Z     throw new ERR_MODULE_NOT_FOUND(
+2026-12-15T12:22:10.120085436Z           ^
+2026-12-15T12:22:10.120087767Z 
+2026-12-15T12:22:10.120094937Z Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/opt/render/project/src/src/types/academic' imported from /opt/render/project/src/src/data/academicReportData.ts
+2026-12-15T12:22:10.120099107Z     at finalizeResolution (node:internal/modules/esm/resolve:272:11)
+2026-12-15T12:22:10.120102487Z     at moduleResolve (node:internal/modules/esm/resolve:879:10)
+2026-12-15T12:22:10.120105547Z     at defaultResolve (node:internal/modules/esm/resolve:1006:11)
+2026-12-15T12:22:10.120108287Z     at #cachedDefaultResolve (node:internal/modules/esm/loader:705:20)
+2026-12-15T12:22:10.120111617Z     at #resolveAndMaybeBlockOnLoaderThread (node:internal/modules/esm/loader:725:38)
+2026-12-15T12:22:10.120114647Z     at ModuleLoader.resolveSync (node:internal/modules/esm/loader:763:56)
+2026-12-15T12:22:10.120117588Z     at #resolve (node:internal/modules/esm/loader:687:17)
+2026-12-15T12:22:10.120120517Z     at ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:607:35)
+2026-12-15T12:22:10.120123218Z     at ModuleJob.syncLink (node:internal/modules/esm/module_job:276:33)
+2026-12-15T12:22:10.120125998Z     at ModuleJob.link (node:internal/modules/esm/module_job:381:17) {
+2026-12-15T12:22:10.120129538Z   code: 'ERR_MODULE_NOT_FOUND',
+2026-12-15T12:22:10.120132278Z   url: 'file:///opt/render/project/src/src/types/academic'
+2026-12-15T12:22:10.120134858Z }
+2026-12-15T12:22:10.120137138Z 
+2026-12-15T12:22:10.120139568Z Node.js v24.24.0
+2026-12-15T12:22:10.128114804Z error: script "start" exited with code 1
+2026-12-15T12:22:14.400465609Z ==> Exited with status 1
+2026-12-15T12:22:14.402641755Z ==> Common ways to troubleshoot your deploy: https://render.com/docs/troubleshooting-deploys
+2026-12-15T12:22:14.814460946Z ==> Instance srv-dcgj1j3l550s73f8o56g-v592c restarted
+2026-12-15T12:22:14.90576055Z ==> Running 'bun run start'
+2026-12-15T12:22:14.922243936Z $ node server.ts
+2026-12-15T12:22:16.400244334Z node:internal/modules/esm/resolve:272
+2026-12-15T12:22:16.400277705Z     throw new ERR_MODULE_NOT_FOUND(
+2026-12-15T12:22:16.400283315Z           ^
+2026-12-15T12:22:16.400287455Z 
+2026-12-15T12:22:16.400292636Z Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/opt/render/project/src/src/types/academic' imported from /opt/render/project/src/src/data/academicReportData.ts
+2026-12-15T12:22:16.400297716Z     at finalizeResolution (node:internal/modules/esm/resolve:272:11)
+2026-12-15T12:22:16.400301046Z     at moduleResolve (node:internal/modules/esm/resolve:879:10)
+2026-12-15T12:22:16.400304536Z     at defaultResolve (node:internal/modules/esm/resolve:1006:11)
+2026-12-15T12:22:16.400309086Z     at #cachedDefaultResolve (node:internal/modules/esm/loader:705:20)
+2026-12-15T12:22:16.400314266Z     at #resolveAndMaybeBlockOnLoaderThread (node:internal/modules/esm/loader:725:38)
+2026-12-15T12:22:16.400318756Z     at ModuleLoader.resolveSync (node:internal/modules/esm/loader:763:56)
+2026-12-15T12:22:16.400323216Z     at #resolve (node:internal/modules/esm/loader:687:17)
+2026-12-15T12:22:16.400327257Z     at ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:607:35)
+2026-12-15T12:22:16.400330837Z     at ModuleJob.syncLink (node:internal/modules/esm/module_job:276:33)
+2026-12-15T12:22:16.400335117Z     at ModuleJob.link (node:internal/modules/esm/module_job:381:17) {
+2026-12-15T12:22:16.400339807Z   code: 'ERR_MODULE_NOT_FOUND',
+2026-12-15T12:22:16.400343887Z   url: 'file:///opt/render/project/src/src/types/academic'
+2026-12-15T12:22:16.400348117Z }
+2026-12-15T12:22:16.400352427Z 
+2026-12-15T12:22:16.400356657Z Node.js v24.24.0
+2026-12-15T12:22:16.406329636Z error: script "start" exited with code 1

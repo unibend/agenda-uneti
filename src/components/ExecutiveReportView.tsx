@@ -162,10 +162,10 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Export & Regenerate Toolbar */}
-      <div className="no-print flex flex-col gap-3 rounded-lg border border-[#E2E8F0] bg-white p-4 lg:flex-row lg:items-center lg:justify-between">
+      <div className="no-print flex flex-col gap-3 rounded-lg border border-[#E2E8F0] bg-white p-4 dark:border-[#1F2937] dark:bg-[#111827] lg:flex-row lg:items-center lg:justify-between">
         <div>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-[#64748B]">
-            <span className="font-mono font-semibold text-[#2563EB] tabular-nums">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[#64748B] dark:text-[#94A3B8]">
+            <span className="font-mono font-semibold text-[#2563EB] tabular-nums dark:text-[#60A5FA]">
               Versión v{reportState.version}
             </span>
             <span>·</span>
@@ -175,11 +175,11 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             {pendingRegeneration && (
               <>
                 <span>·</span>
-                <span className="font-medium text-[#D97706]">Cambios pendientes de regenerar</span>
+                <span className="font-medium text-[#D97706] dark:text-[#FBBF24]">Cambios pendientes de regenerar</span>
               </>
             )}
           </div>
-          <h2 className="mt-0.5 font-display text-base font-bold text-[#0F172A]">
+          <h2 className="mt-0.5 font-display text-base font-bold text-[#0F172A] dark:text-[#F1F5F9]">
             Informe Ejecutivo Consolidado
           </h2>
         </div>
@@ -191,8 +191,8 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             onClick={() => void onRegenerateReport()}
             className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
               pendingRegeneration
-                ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8] hover:bg-[#DBEAFE]'
-                : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:bg-[#F8FAFC]'
+                ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8] hover:bg-[#DBEAFE] dark:border-[#3B82F6] dark:bg-[#172554]/60 dark:text-[#93C5FD] dark:hover:bg-[#1E3A8A]/70'
+                : 'border-[#E2E8F0] bg-white text-[#0F172A] hover:bg-[#F8FAFC] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]'
             }`}
           >
             {regenerating ? (
@@ -206,18 +206,18 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           <button
             type="button"
             onClick={handleDownloadMarkdown}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]"
           >
-            <Download className="h-3.5 w-3.5 text-[#475569]" />
+            <Download className="h-3.5 w-3.5 text-[#475569] dark:text-[#94A3B8]" />
             <span>Descargar .md</span>
           </button>
 
           <button
             type="button"
             onClick={handleDownloadJson}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]"
           >
-            <FileCode2 className="h-3.5 w-3.5 text-[#475569]" />
+            <FileCode2 className="h-3.5 w-3.5 text-[#475569] dark:text-[#94A3B8]" />
             <span>Exportar JSON</span>
           </button>
 
@@ -233,44 +233,44 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       </div>
 
       {/* Printable Report Document Surface */}
-      <article className="space-y-8 rounded-lg border border-[#E2E8F0] bg-white p-6 md:p-8">
-        <header className="border-b border-[#E2E8F0] pb-6">
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#2563EB]">
+      <article className="space-y-8 rounded-lg border border-[#E2E8F0] bg-white p-6 dark:border-[#1F2937] dark:bg-[#111827] md:p-8">
+        <header className="border-b border-[#E2E8F0] pb-6 dark:border-[#1F2937]">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#2563EB] dark:text-[#60A5FA]">
             <FileText className="h-4 w-4" />
             <span>Auditoría Académica UNETI · PNF en Informática</span>
           </div>
-          <h1 className="mt-2 font-display text-2xl font-bold text-[#0F172A]">
+          <h1 className="mt-2 font-display text-2xl font-bold text-[#0F172A] dark:text-[#F1F5F9]">
             Informe de Fechas Límite, Requisitos y Riesgos de Entrega
           </h1>
-          <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#64748B]">
+          <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#64748B] dark:text-[#94A3B8]">
             <span>
-              Corte: <strong className="font-mono text-[#0F172A] tabular-nums">{REPORT_REFERENCE_DATE}</strong>
+              Corte: <strong className="font-mono text-[#0F172A] tabular-nums dark:text-[#F1F5F9]">{REPORT_REFERENCE_DATE}</strong>
             </span>
             <span>·</span>
             <span>
-              Chats: <strong className="font-mono text-[#0F172A] tabular-nums">{reportState.auditStats.totalChatsAnalyzed}</strong>
+              Chats: <strong className="font-mono text-[#0F172A] tabular-nums dark:text-[#F1F5F9]">{reportState.auditStats.totalChatsAnalyzed}</strong>
             </span>
             <span>·</span>
             <span>
-              Mensajes: <strong className="font-mono text-[#0F172A] tabular-nums">{reportState.auditStats.totalMessagesProcessed.toLocaleString()}</strong>
+              Mensajes: <strong className="font-mono text-[#0F172A] tabular-nums dark:text-[#F1F5F9]">{reportState.auditStats.totalMessagesProcessed.toLocaleString()}</strong>
             </span>
             <span>·</span>
             <span>
-              Audios: <strong className="font-mono text-[#0F172A] tabular-nums">{audios.length}</strong>
+              Audios: <strong className="font-mono text-[#0F172A] tabular-nums dark:text-[#F1F5F9]">{audios.length}</strong>
             </span>
             <span>·</span>
             <span>
-              PDFs: <strong className="font-mono text-[#0F172A] tabular-nums">{pdfs.length}</strong>
+              PDFs: <strong className="font-mono text-[#0F172A] tabular-nums dark:text-[#F1F5F9]">{pdfs.length}</strong>
             </span>
           </div>
         </header>
 
         {/* Section 1: Executive Summary */}
         <section className="print-break-inside-avoid space-y-3">
-          <h2 className="font-display text-lg font-bold text-[#0F172A]">
+          <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
             1. Síntesis Ejecutiva Regenerada
           </h2>
-          <p className="text-sm leading-relaxed text-[#334155]">
+          <p className="text-sm leading-relaxed text-[#334155] dark:text-[#CBD5E1]">
             {reportState.executiveSummary}
           </p>
         </section>
@@ -278,46 +278,46 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
         {/* Section 2: Discrepancies & Risk Matrix */}
         <section className="print-break-inside-avoid space-y-3">
           <div className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 text-[#D97706]" />
-            <h2 className="font-display text-lg font-bold text-[#0F172A]">
+            <ShieldAlert className="h-4 w-4 text-[#D97706] dark:text-[#FBBF24]" />
+            <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
               2. Matriz de Riesgos y Discrepancias ({reportState.discrepancies.length})
             </h2>
           </div>
-          <div className="overflow-x-auto rounded-md border border-[#E2E8F0]">
+          <div className="overflow-x-auto rounded-md border border-[#E2E8F0] dark:border-[#334155]">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
-                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold uppercase tracking-wider text-[#64748B]">
+                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold uppercase tracking-wider text-[#64748B] dark:border-[#1F2937] dark:bg-[#0F172A] dark:text-[#94A3B8]">
                   <th className="px-3 py-2.5">Materia</th>
                   <th className="px-3 py-2.5">Conflicto / Riesgo</th>
                   <th className="px-3 py-2.5">Evidencia</th>
                   <th className="px-3 py-2.5">Acción Recomendada</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E2E8F0]">
+              <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#1F2937]">
                 {reportState.discrepancies.map((risk) => (
                   <tr key={risk.id}>
-                    <td className={`${cellPad} font-medium text-[#0F172A]`}>
+                    <td className={`${cellPad} font-medium text-[#0F172A] dark:text-[#F1F5F9]`}>
                       {risk.courseName}
                       <div
                         className={`mt-0.5 font-mono text-[11px] uppercase ${
                           risk.severity === 'high'
-                            ? 'text-[#DC2626]'
+                            ? 'text-[#DC2626] dark:text-[#F87171]'
                             : risk.severity === 'medium'
-                              ? 'text-[#D97706]'
-                              : 'text-[#64748B]'
+                              ? 'text-[#D97706] dark:text-[#FBBF24]'
+                              : 'text-[#64748B] dark:text-[#94A3B8]'
                         }`}
                       >
                         Riesgo {risk.severity === 'high' ? 'Alto' : risk.severity === 'medium' ? 'Medio' : 'Bajo'}
                       </div>
                     </td>
-                    <td className={`${cellPad} text-[#334155]`}>
-                      <div className="font-semibold text-[#0F172A]">{risk.title}</div>
+                    <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>
+                      <div className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">{risk.title}</div>
                       <p className="mt-0.5 leading-relaxed">{risk.conflictDetail}</p>
                     </td>
-                    <td className={`whitespace-nowrap font-mono text-[#475569] tabular-nums ${cellPad}`}>
+                    <td className={`whitespace-nowrap font-mono text-[#475569] tabular-nums dark:text-[#94A3B8] ${cellPad}`}>
                       {risk.evidenceMessages}
                     </td>
-                    <td className={`${cellPad} leading-relaxed text-[#334155]`}>
+                    <td className={`${cellPad} leading-relaxed text-[#334155] dark:text-[#CBD5E1]`}>
                       {risk.recommendedAction}
                     </td>
                   </tr>
@@ -329,29 +329,29 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
 
         {/* Section 3: Team Rules & Submission Channels Matrix */}
         <section className="print-break-inside-avoid space-y-3">
-          <h2 className="font-display text-lg font-bold text-[#0F172A]">
+          <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
             3. Reglas de Equipos, Canales de Entrega y Uso de IA
           </h2>
-          <div className="overflow-x-auto rounded-md border border-[#E2E8F0]">
+          <div className="overflow-x-auto rounded-md border border-[#E2E8F0] dark:border-[#334155]">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
-                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold uppercase tracking-wider text-[#64748B]">
+                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold uppercase tracking-wider text-[#64748B] dark:border-[#1F2937] dark:bg-[#0F172A] dark:text-[#94A3B8]">
                   <th className="px-3 py-2.5">Materia &amp; Docente</th>
                   <th className="px-3 py-2.5">Horario Vigente</th>
                   <th className="px-3 py-2.5">Regla de Equipos</th>
                   <th className="px-3 py-2.5">Canal Estricto</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E2E8F0]">
+              <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#1F2937]">
                 {reportState.courses.map((c) => (
                   <tr key={c.id}>
                     <td className={cellPad}>
-                      <div className="font-semibold text-[#0F172A]">{c.name}</div>
-                      <div className="mt-0.5 text-[#64748B]">{c.professor}</div>
+                      <div className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">{c.name}</div>
+                      <div className="mt-0.5 text-[#64748B] dark:text-[#94A3B8]">{c.professor}</div>
                     </td>
-                    <td className={`${cellPad} text-[#334155]`}>{c.schedule}</td>
-                    <td className={`${cellPad} text-[#334155]`}>{c.teamPolicy}</td>
-                    <td className={`${cellPad} text-[#334155]`}>
+                    <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>{c.schedule}</td>
+                    <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>{c.teamPolicy}</td>
+                    <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>
                       {c.submissionChannels[0]}
                     </td>
                   </tr>
@@ -363,16 +363,16 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
 
         {/* Section 4: Incorporated PDFs & Audios */}
         <section className="print-break-inside-avoid space-y-3">
-          <h2 className="font-display text-lg font-bold text-[#0F172A]">
+          <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
             4. Fuentes Multimedia y Documentos PDF Incorporados ({pdfs.length} PDFs · {audios.length} Audios)
           </h2>
-          <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0]">
+          <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] dark:divide-[#1F2937] dark:border-[#334155]">
             {pdfs.map((p) => (
               <div key={p.id} className="px-4 py-3 text-xs">
-                <div className="font-semibold text-[#0F172A]">
-                  {p.title} <span className="font-mono font-normal text-[#64748B]">({p.filename})</span>
+                <div className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                  {p.title} <span className="font-mono font-normal text-[#64748B] dark:text-[#94A3B8]">({p.filename})</span>
                 </div>
-                <p className="mt-0.5 text-[#475569]">{p.summary}</p>
+                <p className="mt-0.5 text-[#475569] dark:text-[#94A3B8]">{p.summary}</p>
               </div>
             ))}
           </div>
@@ -382,24 +382,24 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
         {reportState.missingArtifacts.length > 0 && (
           <section className="print-break-inside-avoid space-y-3">
             <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 text-[#64748B]" />
-              <h2 className="font-display text-lg font-bold text-[#0F172A]">
+              <AlertTriangle className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+              <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
                 5. Artefactos Aún Faltantes en el Corpus
               </h2>
             </div>
-            <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0]">
+            <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] dark:divide-[#1F2937] dark:border-[#334155]">
               {reportState.missingArtifacts.map((item, idx) => (
                 <div
                   key={idx}
                   className="flex flex-col gap-1 px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between"
                 >
                   <div>
-                    <span className="font-semibold text-[#0F172A]">{item.artifactName}</span>
-                    <span className="mx-1.5 text-[#94A3B8]">·</span>
-                    <span className="text-[#475569]">{item.courseName}</span>
-                    <div className="mt-0.5 text-[#64748B]">{item.context}</div>
+                    <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">{item.artifactName}</span>
+                    <span className="mx-1.5 text-[#94A3B8] dark:text-[#64748B]">·</span>
+                    <span className="text-[#475569] dark:text-[#CBD5E1]">{item.courseName}</span>
+                    <div className="mt-0.5 text-[#64748B] dark:text-[#94A3B8]">{item.context}</div>
                   </div>
-                  <div className="shrink-0 font-mono text-[#64748B] tabular-nums">
+                  <div className="shrink-0 font-mono text-[#64748B] tabular-nums dark:text-[#94A3B8]">
                     {item.artifactType} · {item.sourceMessage}
                   </div>
                 </div>

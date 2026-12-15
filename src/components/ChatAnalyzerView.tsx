@@ -247,17 +247,17 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Upload & Replace Card */}
-      <div className="rounded-lg border border-[#E2E8F0] bg-white p-6">
+      <div className="rounded-lg border border-[#E2E8F0] bg-white p-6 dark:border-[#1F2937] dark:bg-[#111827]">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <div className="flex items-center gap-2 text-xs font-medium text-[#2563EB]">
+            <div className="flex items-center gap-2 text-xs font-medium text-[#2563EB] dark:text-[#60A5FA]">
               <Sparkles className="h-3.5 w-3.5" />
               <span>Actualización y reemplazo en MongoDB y caché local</span>
             </div>
-            <h2 className="mt-1 font-display text-lg font-bold text-[#0F172A]">
+            <h2 className="mt-1 font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
               Importar o Reemplazar Exportación de Telegram (result.json)
             </h2>
-            <p className="mt-1 text-xs text-[#475569]">
+            <p className="mt-1 text-xs text-[#475569] dark:text-[#94A3B8]">
               Sube un JSON actualizado de Telegram. El sistema detectará automáticamente qué materia existente coincide por nombre (con opción de cambiar el destino manualmente) para sincronizarlo en MongoDB y caché local.
             </p>
           </div>
@@ -280,14 +280,14 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
         </div>
 
         {errorMsg && (
-          <div className="mt-4 flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2.5 text-xs text-[#991B1B]">
+          <div className="mt-4 flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2.5 text-xs text-[#991B1B] dark:border-[#7F1D1D] dark:bg-[#450A0A]/60 dark:text-[#FCA5A5]">
             <AlertCircle className="h-4 w-4 shrink-0" />
             <span>{errorMsg}</span>
           </div>
         )}
 
         {savedNotice && (
-          <div className="mt-4 flex flex-col gap-2 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 text-xs text-[#166534] sm:flex-row sm:items-center sm:justify-between">
+          <div className="mt-4 flex flex-col gap-2 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 text-xs text-[#166534] dark:border-[#14532D] dark:bg-[#052E16]/60 dark:text-[#86EFAC] sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
               <span>{savedNotice}</span>
@@ -313,20 +313,20 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
 
       {/* Replacement Target Confirmation + Extracted Preview */}
       {pendingUpload && (
-        <div className="space-y-5 rounded-lg border border-[#BFDBFE] bg-white p-6">
-          <div className="flex flex-col gap-4 border-b border-[#E2E8F0] pb-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="space-y-5 rounded-lg border border-[#BFDBFE] bg-white p-6 dark:border-[#1E3A8A] dark:bg-[#111827]">
+          <div className="flex flex-col gap-4 border-b border-[#E2E8F0] pb-4 dark:border-[#1F2937] lg:flex-row lg:items-center lg:justify-between">
             <div>
-              <div className="flex items-center gap-2 text-xs font-medium text-[#16A34A]">
+              <div className="flex items-center gap-2 text-xs font-medium text-[#16A34A] dark:text-[#4ADE80]">
                 <CheckCircle2 className="h-4 w-4" />
                 <span>Archivo leído: {pendingUpload.filename}</span>
                 <span>·</span>
                 <span className="font-mono tabular-nums">{pendingUpload.messageCount} mensajes</span>
               </div>
-              <h3 className="mt-1 font-display text-xl font-bold text-[#0F172A]">
+              <h3 className="mt-1 font-display text-xl font-bold text-[#0F172A] dark:text-[#F1F5F9]">
                 {pendingUpload.analysis.courseName || pendingUpload.telegramTitle}
               </h3>
-              <div className="mt-1 text-xs text-[#475569]">
-                Docente: <strong className="text-[#0F172A]">{pendingUpload.analysis.professor}</strong> · Horario: {pendingUpload.analysis.schedule}
+              <div className="mt-1 text-xs text-[#475569] dark:text-[#94A3B8]">
+                Docente: <strong className="text-[#0F172A] dark:text-[#F1F5F9]">{pendingUpload.analysis.professor}</strong> · Horario: {pendingUpload.analysis.schedule}
               </div>
             </div>
 
@@ -335,7 +335,7 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                 value={targetSlotId}
                 onChange={(e) => setTargetSlotId(e.target.value)}
                 aria-label="Destino del JSON en tu espacio académico"
-                className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs font-medium text-[#0F172A] focus:border-[#2563EB] focus:outline-none"
+                className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs font-medium text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9]"
               >
                 {storedChats.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -365,30 +365,30 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
             </div>
           </div>
 
-          <p className="text-sm leading-relaxed text-[#334155]">
+          <p className="text-sm leading-relaxed text-[#334155] dark:text-[#CBD5E1]">
             {pendingUpload.analysis.summary}
           </p>
 
           <div>
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8]">
               Fechas Límite Detectadas ({pendingUpload.analysis.deadlines.length})
             </h4>
-            <div className="mt-2 divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0]">
+            <div className="mt-2 divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] dark:divide-[#1F2937] dark:border-[#334155]">
               {pendingUpload.analysis.deadlines.length === 0 ? (
-                <div className="p-4 text-xs text-[#64748B]">
+                <div className="p-4 text-xs text-[#64748B] dark:text-[#94A3B8]">
                   No se detectaron fechas límite explícitas.
                 </div>
               ) : (
                 pendingUpload.analysis.deadlines.map((d, idx) => (
                   <div key={idx} className="p-3.5 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold text-[#0F172A]">{d.title}</span>
-                      <span className="font-mono font-medium text-[#2563EB] tabular-nums">
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">{d.title}</span>
+                      <span className="font-mono font-medium text-[#2563EB] tabular-nums dark:text-[#60A5FA]">
                         {d.dueDate} · {d.status}
                       </span>
                     </div>
-                    <p className="mt-1 text-[#334155]">{d.requirements}</p>
-                    <div className="mt-1 text-[#64748B]">
+                    <p className="mt-1 text-[#334155] dark:text-[#CBD5E1]">{d.requirements}</p>
+                    <div className="mt-1 text-[#64748B] dark:text-[#94A3B8]">
                       Canal: {d.submissionChannel}
                       {d.sourceMessageIds ? ` · Mensajes: ${d.sourceMessageIds}` : ''}
                     </div>
@@ -401,10 +401,10 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
       )}
 
       {/* Stored Chats Inventory in IndexedDB */}
-      <div className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+      <div className="rounded-lg border border-[#E2E8F0] bg-white p-5 dark:border-[#1F2937] dark:bg-[#111827]">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#64748B]">
-            <Database className="h-4 w-4 text-[#2563EB]" />
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8]">
+            <Database className="h-4 w-4 text-[#2563EB] dark:text-[#60A5FA]" />
             <h3>Chats Guardados en tu Espacio ({storedChats.length})</h3>
           </div>
           {pendingRegeneration && (
@@ -412,7 +412,7 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
               type="button"
               disabled={regenerating}
               onClick={() => void onRegenerateReport()}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#2563EB] bg-[#EFF6FF] px-3 py-1.5 text-xs font-medium text-[#1D4ED8] hover:bg-[#DBEAFE] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#2563EB] bg-[#EFF6FF] px-3 py-1.5 text-xs font-medium text-[#1D4ED8] hover:bg-[#DBEAFE] disabled:opacity-50 dark:border-[#3B82F6] dark:bg-[#172554]/60 dark:text-[#93C5FD] dark:hover:bg-[#1E3A8A]/70"
             >
               {regenerating ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -424,10 +424,10 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
           )}
         </div>
 
-        <div className="mt-3 overflow-x-auto rounded-md border border-[#E2E8F0]">
+        <div className="mt-3 overflow-x-auto rounded-md border border-[#E2E8F0] dark:border-[#334155]">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold uppercase tracking-wider text-[#64748B]">
+              <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold uppercase tracking-wider text-[#64748B] dark:border-[#1F2937] dark:bg-[#0F172A] dark:text-[#94A3B8]">
                 <th className="px-3 py-2.5">Materia</th>
                 <th className="px-3 py-2.5">Archivo Activo</th>
                 <th className="px-3 py-2.5">Grupo de Telegram</th>
@@ -435,23 +435,23 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                 <th className="px-3 py-2.5">Rango / Origen</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E2E8F0]">
+            <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#1F2937]">
               {storedChats.map((chat) => (
                 <tr key={chat.id}>
-                  <td className="px-3 py-2.5 font-medium text-[#0F172A]">
+                  <td className="px-3 py-2.5 font-medium text-[#0F172A] dark:text-[#F1F5F9]">
                     {chat.courseName}
                   </td>
-                  <td className="px-3 py-2.5 font-mono text-[#0F172A]">
+                  <td className="px-3 py-2.5 font-mono text-[#0F172A] dark:text-[#F1F5F9]">
                     <span className="inline-flex items-center gap-1.5">
-                      <FileJson className="h-3.5 w-3.5 text-[#2563EB]" />
+                      <FileJson className="h-3.5 w-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
                       {chat.filename}
                     </span>
                   </td>
-                  <td className="px-3 py-2.5 text-[#334155]">{chat.telegramTitle}</td>
-                  <td className="px-3 py-2.5 text-right font-mono font-medium text-[#0F172A] tabular-nums">
+                  <td className="px-3 py-2.5 text-[#334155] dark:text-[#CBD5E1]">{chat.telegramTitle}</td>
+                  <td className="px-3 py-2.5 text-right font-mono font-medium text-[#0F172A] tabular-nums dark:text-[#F1F5F9]">
                     {chat.messageCount}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[#64748B] tabular-nums">
+                  <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[#64748B] tabular-nums dark:text-[#94A3B8]">
                     {chat.dateRange}
                     {chat.isReplaced ? ' · Reemplazado' : ''}
                   </td>

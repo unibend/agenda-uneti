@@ -15,11 +15,13 @@ import {
   Loader2,
   LogOut,
   Mic,
+  Moon,
   RefreshCw,
   RotateCcw,
   Shield,
   Sliders,
   Sparkles,
+  Sun,
   Trash2,
   Unlink,
   Upload,
@@ -36,6 +38,14 @@ import {
   type ServerHealthStatus,
   type SttProviderKind,
 } from '../lib/apiClient';
+import {
+  formatFirebaseAuthError,
+  linkCurrentUserWithGoogle,
+  linkCurrentUserWithPassword,
+  reloadCurrentUserState,
+  sendVerificationToCurrentUser,
+} from '../lib/firebase';
+import type { ThemeMode } from '../hooks/useTheme';
 import type { MoodleSnapshotPayload } from '../types/academic';
 import { PWAInstallButton } from './PWAInstallUI';
 
@@ -44,6 +54,8 @@ type SettingsTab = 'conexiones' | 'cuenta' | 'preferencias';
 interface SettingsViewProps {
   userEmail: string;
   userUid: string;
+  authProviders?: string[];
+  emailVerified?: boolean;
   dbConnected: boolean;
   hostGeminiFallbackEnabled?: boolean;
   healthStatus: ServerHealthStatus | null;
@@ -58,9 +70,12 @@ interface SettingsViewProps {
     courses: number;
   };
   exportingBackup: boolean;
+  theme?: ThemeMode;
+  onToggleTheme?: () => void;
   onPingServer: () => Promise<void>;
   onConfigUpdated: (next: PublicUserConfigSummary) => void;
   onMoodleUpdated: (next: MoodleSnapshotPayload) => void;
+  onAuthMethodsChanged?: (state: { providers: string[]; emailVerified: boolean }) => void;
   onExportBackup: () => Promise<void>;
   onSelectBackupFile: (file: File) => Promise<void>;
   onResetLocalWorkspace: () => Promise<void>;
@@ -80,6 +95,8 @@ const GEMINI_MODEL_OPTIONS = [
 export const SettingsView: React.FC<SettingsViewProps> = ({
   userEmail,
   userUid,
+  authProviders = [],
+  emailVerified = false,
   dbConnected,
   hostGeminiFallbackEnabled = false,
   healthStatus,
@@ -88,9 +105,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   moodle,
   counts,
   exportingBackup,
+  theme = 'dark',
+  onToggleTheme,
   onPingServer,
   onConfigUpdated,
   onMoodleUpdated,
+  onAuthMethodsChanged,
   onExportBackup,
   onSelectBackupFile,
   onResetLocalWorkspace,
@@ -132,12 +152,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [confirmWipeCloud, setConfirmWipeCloud] = useState(false);
   const [wiping, setWiping] = useState(false);
 
+  // Account linking state
+  const [linkedProviders, setLinkedProviders] = useState<string[]>(authProviders);
+  const [isEmailVerified, setIsEmailVerified] = useState<boolean>(emailVerified);
+  const [showAddPasswordForm, setShowAddPasswordForm] = useState(false);
+  const [linkNewPassword, setLinkNewPassword] = useState('');
+  const [linkConfirmPassword, setLinkConfirmPassword] = useState('');
+  const [linkingMethod, setLinkingMethod] = useState<
+    'google' | 'password' | 'verify' | 'refresh' | null
+  >(null);
+
   // Feedback banners
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const backupInputRef = useRef<HTMLInputElement>(null);
   const legacyInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setLinkedProviders(authProviders);
+    setIsEmailVerified(emailVerified);
+  }, [authProviders, emailVerified]);
+
+  const onAuthMethodsChangedRef = useRef(onAuthMethodsChanged);
+  useEffect(() => {
+    onAuthMethodsChangedRef.current = onAuthMethodsChanged;
+  }, [onAuthMethodsChanged]);
+
+  useEffect(() => {
+    if (activeTab !== 'cuenta') return;
+    let active = true;
+    void reloadCurrentUserState()
+      .then((state) => {
+        if (!active || !state) return;
+        setLinkedProviders(state.providers);
+        setIsEmailVerified(state.emailVerified);
+        onAuthMethodsChangedRef.current?.(state);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [activeTab]);
 
   useEffect(() => {
     if (!config) return;
@@ -319,6 +375,94 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleLinkGoogleAccount = async () => {
+    setLinkingMethod('google');
+    clearFeedback();
+    try {
+      const next = await linkCurrentUserWithGoogle();
+      setLinkedProviders(next.providers);
+      setIsEmailVerified(next.emailVerified);
+      onAuthMethodsChanged?.(next);
+      setSuccessMsg(
+        'Cuenta de Google vinculada. Ahora puedes entrar con Google o con tu correo y contraseña.'
+      );
+    } catch (err) {
+      setErrorMsg(formatFirebaseAuthError(err));
+    } finally {
+      setLinkingMethod(null);
+    }
+  };
+
+  const handleLinkPasswordAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    if (linkNewPassword.length < 6) {
+      setErrorMsg('La contraseña debe tener al menos 6 caracteres.');
+      return;
+    }
+    if (linkNewPassword !== linkConfirmPassword) {
+      setErrorMsg('Las contraseñas no coinciden.');
+      return;
+    }
+    setLinkingMethod('password');
+    try {
+      const next = await linkCurrentUserWithPassword(linkNewPassword);
+      setLinkedProviders(next.providers);
+      setIsEmailVerified(next.emailVerified);
+      onAuthMethodsChanged?.(next);
+      setLinkNewPassword('');
+      setLinkConfirmPassword('');
+      setShowAddPasswordForm(false);
+      setSuccessMsg(
+        'Contraseña vinculada a tu cuenta. Ya puedes iniciar sesión tanto con Google como con correo y contraseña.'
+      );
+    } catch (err) {
+      setErrorMsg(formatFirebaseAuthError(err));
+    } finally {
+      setLinkingMethod(null);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setLinkingMethod('verify');
+    clearFeedback();
+    try {
+      await sendVerificationToCurrentUser();
+      setSuccessMsg(
+        'Te enviamos un enlace de verificación a tu correo. Ábrelo y luego pulsa "Actualizar estado".'
+      );
+    } catch (err) {
+      setErrorMsg(formatFirebaseAuthError(err));
+    } finally {
+      setLinkingMethod(null);
+    }
+  };
+
+  const handleRefreshVerificationState = async () => {
+    setLinkingMethod('refresh');
+    clearFeedback();
+    try {
+      const next = await reloadCurrentUserState();
+      if (next) {
+        setLinkedProviders(next.providers);
+        setIsEmailVerified(next.emailVerified);
+        onAuthMethodsChanged?.(next);
+        setSuccessMsg(
+          next.emailVerified
+            ? 'Tu correo ya figura como verificado.'
+            : 'El correo todavía aparece sin verificar. Revisa tu bandeja o spam.'
+        );
+      }
+    } catch (err) {
+      setErrorMsg(formatFirebaseAuthError(err));
+    } finally {
+      setLinkingMethod(null);
+    }
+  };
+
+  const hasGoogleLinked = linkedProviders.includes('google.com');
+  const hasPasswordLinked = linkedProviders.includes('password');
+
   const needsUserAiKey =
     (aiProvider === 'gemini' && !config?.hasGeminiKey && !hostGeminiFallbackEnabled) ||
     (aiProvider === 'openai-compatible' && !config?.hasOpenAiKey);
@@ -328,12 +472,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   return (
     <div className="space-y-6">
       {/* 3-Tab Settings Navigation */}
-      <div className="rounded-lg border border-[#E2E8F0] bg-white">
-        <div className="border-b border-[#E2E8F0] px-5 pt-4">
-          <h2 className="font-display text-lg font-bold text-[#0F172A]">
+      <div className="rounded-lg border border-[#E2E8F0] bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="border-b border-[#E2E8F0] px-5 pt-4 dark:border-slate-800">
+          <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-slate-100">
             Configuración de la Plataforma
           </h2>
-          <p className="mt-0.5 text-xs text-[#475569]">
+          <p className="mt-0.5 text-xs text-[#475569] dark:text-slate-400">
             Administra claves cifradas de IA, conexión manual con UNETI Moodle, importación de datos y preferencias offline.
           </p>
 
@@ -358,8 +502,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   }}
                   className={`inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 pb-3 text-xs font-medium transition-colors ${
                     active
-                      ? 'border-[#2563EB] text-[#1D4ED8]'
-                      : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+                      ? 'border-[#2563EB] text-[#1D4ED8] dark:border-blue-400 dark:text-blue-400'
+                      : 'border-transparent text-[#64748B] hover:text-[#0F172A] dark:text-slate-400 dark:hover:text-slate-200'
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5" />
@@ -372,20 +516,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div className="space-y-5 p-5 text-xs">
           {!dbConnected && (
-            <div className="rounded-md border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[#92400E]">
+            <div className="rounded-md border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[#92400E] dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-300">
               MongoDB no está conectado todavía (<code className="font-mono">MONGODB_URI</code> pendiente). La configuración remota, claves cifradas y sincronización de Moodle requieren conexión activa.
             </div>
           )}
 
           {errorMsg && (
-            <div className="flex items-start gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] p-3 text-[#991B1B]">
+            <div className="flex items-start gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] p-3 text-[#991B1B] dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-300">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
               <span>{errorMsg}</span>
             </div>
           )}
 
           {successMsg && (
-            <div className="flex items-start gap-2 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] p-3 text-[#166534]">
+            <div className="flex items-start gap-2 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] p-3 text-[#166534] dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-300">
               <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
               <span>{successMsg}</span>
             </div>
@@ -399,26 +543,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {/* AI & STT Form */}
                 <form
                   onSubmit={handleSaveAiConfig}
-                  className="space-y-4 rounded-md border border-[#E2E8F0] p-4 xl:col-span-7"
+                  className="space-y-4 rounded-md border border-[#E2E8F0] p-4 dark:border-slate-800 dark:bg-slate-900/60 xl:col-span-7"
                 >
                   <div>
-                    <div className="flex items-center gap-1.5 font-semibold text-[#0F172A]">
-                      <Sparkles className="h-4 w-4 text-[#2563EB]" />
+                    <div className="flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      <Sparkles className="h-4 w-4 text-[#2563EB] dark:text-blue-400" />
                       <span>Proveedores de IA y Transcripción (STT)</span>
                     </div>
-                    <p className="mt-0.5 text-[11px] text-[#64748B]">
+                    <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
                       Google AI Studio viene preseleccionado. Tus claves se cifran con AES-256-GCM en el servidor.
                     </p>
                   </div>
 
                   {needsUserAiKey && (
-                    <div className="rounded-md border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[#92400E]">
+                    <div className="rounded-md border border-[#FDE68A] bg-[#FFFBEB] p-3 text-[#92400E] dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-300">
                       El servidor no comparte clave global de IA. Pega tu propia clave gratuita de Google AI Studio o configura un proveedor OpenAI-compatible.
                     </div>
                   )}
 
                   {hostGeminiFallbackEnabled && !config?.hasGeminiKey && aiProvider === 'gemini' && (
-                    <div className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF] p-3 text-[#1E40AF]">
+                    <div className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF] p-3 text-[#1E40AF] dark:border-blue-500/30 dark:bg-blue-950/30 dark:text-blue-300">
                       Respaldo del anfitrión habilitado: si no guardas una clave propia, se usará temporalmente la clave del servidor.
                     </div>
                   )}
@@ -429,8 +573,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onClick={() => setAiProvider('gemini')}
                       className={`rounded-md border px-3 py-2 text-left transition-colors ${
                         aiProvider === 'gemini'
-                          ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8]'
-                          : 'border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F8FAFC]'
+                          ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8] dark:border-blue-500 dark:bg-blue-950/40 dark:text-blue-300'
+                          : 'border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800/70'
                       }`}
                     >
                       <div className="font-semibold">Google AI Studio (Gemini)</div>
@@ -444,8 +588,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onClick={() => setAiProvider('openai-compatible')}
                       className={`rounded-md border px-3 py-2 text-left transition-colors ${
                         aiProvider === 'openai-compatible'
-                          ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8]'
-                          : 'border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F8FAFC]'
+                          ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8] dark:border-blue-500 dark:bg-blue-950/40 dark:text-blue-300'
+                          : 'border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800/70'
                       }`}
                     >
                       <div className="font-semibold">OpenAI-compatible</div>
@@ -458,12 +602,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {aiProvider === 'gemini' ? (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div>
-                        <label className="block font-medium text-[#334155]">Modelo Gemini</label>
+                        <label className="block font-medium text-[#334155] dark:text-slate-300">
+                          Modelo Gemini
+                        </label>
                         <select
                           value={geminiModel}
                           onChange={(e) => setGeminiModel(e.target.value)}
                           disabled={!dbConnected || savingAi}
-                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none"
+                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                         >
                           {GEMINI_MODEL_OPTIONS.map((m) => (
                             <option key={m.value} value={m.value}>
@@ -475,8 +621,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                       <div>
                         <div className="flex items-center justify-between gap-2">
-                          <label className="flex items-center gap-1 font-medium text-[#334155]">
-                            <KeyRound className="h-3.5 w-3.5 text-[#2563EB]" />
+                          <label className="flex items-center gap-1 font-medium text-[#334155] dark:text-slate-300">
+                            <KeyRound className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
                             <span>API Key Google AI Studio</span>
                           </label>
                           {config?.hasGeminiKey && (
@@ -484,7 +630,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               type="button"
                               disabled={savingAi}
                               onClick={() => void handleClearKey('gemini')}
-                              className="text-[11px] font-medium text-[#DC2626] hover:underline"
+                              className="text-[11px] font-medium text-[#DC2626] hover:underline dark:text-red-400"
                             >
                               Quitar ({config.maskedKeys.gemini})
                             </button>
@@ -500,19 +646,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               ? 'Escribe nueva clave para reemplazar'
                               : 'AIzaSy...'
                           }
-                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC]"
+                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-900"
                         />
                       </div>
                     </div>
                   ) : (
                     <div className="space-y-3">
-                      <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 text-[11px] text-[#475569]">
+                      <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 text-[11px] text-[#475569] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-400">
                         Al subir PDFs con modelos OpenAI-compatible, el texto del PDF se extrae automáticamente en el navegador antes de enviarse al servidor.
                       </div>
 
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div>
-                          <label className="block font-medium text-[#334155]">
+                          <label className="block font-medium text-[#334155] dark:text-slate-300">
                             URL Base (https://)
                           </label>
                           <input
@@ -521,12 +667,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             onChange={(e) => setOpenAiBaseUrl(e.target.value)}
                             disabled={!dbConnected || savingAi}
                             placeholder="https://api.openai.com/v1"
-                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC]"
+                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-900"
                           />
                         </div>
 
                         <div>
-                          <label className="block font-medium text-[#334155]">
+                          <label className="block font-medium text-[#334155] dark:text-slate-300">
                             Nombre del Modelo
                           </label>
                           <input
@@ -535,20 +681,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             onChange={(e) => setOpenAiModel(e.target.value)}
                             disabled={!dbConnected || savingAi}
                             placeholder="gpt-4o-mini, llama-3.3-70b-versatile"
-                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC]"
+                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-900"
                           />
                         </div>
                       </div>
 
                       <div>
                         <div className="flex items-center justify-between gap-2">
-                          <label className="font-medium text-[#334155]">API Key del Endpoint</label>
+                          <label className="font-medium text-[#334155] dark:text-slate-300">
+                            API Key del Endpoint
+                          </label>
                           {config?.hasOpenAiKey && (
                             <button
                               type="button"
                               disabled={savingAi}
                               onClick={() => void handleClearKey('openAi')}
-                              className="text-[11px] font-medium text-[#DC2626] hover:underline"
+                              className="text-[11px] font-medium text-[#DC2626] hover:underline dark:text-red-400"
                             >
                               Quitar ({config.maskedKeys.openAi})
                             </button>
@@ -564,22 +712,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               ? 'Escribe nueva clave para reemplazar'
                               : 'sk-...'
                           }
-                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC]"
+                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-900"
                         />
                       </div>
                     </div>
                   )}
 
                   {/* STT Section */}
-                  <div className="space-y-3 border-t border-[#E2E8F0] pt-3">
-                    <div className="flex items-center gap-1.5 font-semibold text-[#0F172A]">
-                      <Mic className="h-3.5 w-3.5 text-[#2563EB]" />
+                  <div className="space-y-3 border-t border-[#E2E8F0] pt-3 dark:border-slate-800">
+                    <div className="flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      <Mic className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
                       <span>Transcripción de Audio (STT)</span>
                     </div>
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div>
-                        <label className="block font-medium text-[#334155]">Proveedor STT</label>
+                        <label className="block font-medium text-[#334155] dark:text-slate-300">
+                          Proveedor STT
+                        </label>
                         <select
                           value={sttProvider}
                           onChange={(e) => {
@@ -590,7 +740,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             }
                           }}
                           disabled={!dbConnected || savingAi}
-                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none"
+                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                         >
                           <option value="gemini">Google Gemini Multimodal</option>
                           <option value="groq">Groq Whisper (whisper-large-v3-turbo)</option>
@@ -601,13 +751,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       {sttProvider === 'groq' && (
                         <div>
                           <div className="flex items-center justify-between gap-2">
-                            <label className="font-medium text-[#334155]">Groq API Key</label>
+                            <label className="font-medium text-[#334155] dark:text-slate-300">
+                              Groq API Key
+                            </label>
                             {config?.hasGroqKey && (
                               <button
                                 type="button"
                                 disabled={savingAi}
                                 onClick={() => void handleClearKey('groq')}
-                                className="text-[11px] font-medium text-[#DC2626] hover:underline"
+                                className="text-[11px] font-medium text-[#DC2626] hover:underline dark:text-red-400"
                               >
                                 Quitar ({config.maskedKeys.groq})
                               </button>
@@ -623,14 +775,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 ? 'Reemplazar clave Groq guardada'
                                 : 'gsk_...'
                             }
-                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none"
+                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
                           />
                         </div>
                       )}
 
                       {sttProvider === 'openai-compatible' && (
                         <div>
-                          <label className="block font-medium text-[#334155]">
+                          <label className="block font-medium text-[#334155] dark:text-slate-300">
                             Modelo de Audio
                           </label>
                           <input
@@ -638,7 +790,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             value={sttModel || 'whisper-1'}
                             onChange={(e) => setSttModel(e.target.value)}
                             disabled={!dbConnected || savingAi}
-                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none"
+                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                           />
                         </div>
                       )}
@@ -658,37 +810,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </form>
 
                 {/* UNETI Moodle Connection (Report-Only, No Change Alerts/Logs) */}
-                <div className="space-y-4 rounded-md border border-[#E2E8F0] p-4 xl:col-span-5">
+                <div className="space-y-4 rounded-md border border-[#E2E8F0] p-4 dark:border-slate-800 dark:bg-slate-900/60 xl:col-span-5">
                   <div>
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 font-semibold text-[#0F172A]">
-                        <GraduationCap className="h-4 w-4 text-[#2563EB]" />
+                      <div className="flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                        <GraduationCap className="h-4 w-4 text-[#2563EB] dark:text-blue-400" />
                         <span>Campus UNETI (Moodle)</span>
                       </div>
-                      <span className="font-mono text-[11px] text-[#64748B]">Sync manual</span>
+                      <span className="font-mono text-[11px] text-[#64748B] dark:text-slate-400">
+                        Sync manual
+                      </span>
                     </div>
-                    <p className="mt-0.5 text-[11px] text-[#64748B]">
+                    <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
                       Los datos capturados de UNETI se utilizan únicamente al construir tu reporte y responder consultas en el corpus.
                     </p>
                   </div>
 
-                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
-                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#334155]">
-                      <Link2 className="h-3.5 w-3.5 text-[#2563EB]" />
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#334155] dark:text-slate-300">
+                      <Link2 className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
                       <span>Endpoint fijo:</span>
                     </div>
-                    <div className="mt-0.5 font-mono text-[11px] text-[#1E40AF]">
+                    <div className="mt-0.5 font-mono text-[11px] text-[#1E40AF] dark:text-blue-300">
                       {LOCKED_UNETI_URL}
                     </div>
                   </div>
 
                   {moodle?.connected && (
-                    <div className="space-y-2.5 rounded-md border border-[#BBF7D0] bg-[#F0FDF4]/60 p-3">
-                      <div className="font-semibold text-[#166534]">
+                    <div className="space-y-2.5 rounded-md border border-[#BBF7D0] bg-[#F0FDF4]/60 p-3 dark:border-emerald-500/30 dark:bg-emerald-950/30">
+                      <div className="font-semibold text-[#166534] dark:text-emerald-300">
                         Conectado como {moodle.username || config?.moodleUsername || 'Estudiante'}
                         {moodle.useMock ? ' (Modo Simulador)' : ''}
                       </div>
-                      <div className="font-mono text-[11px] text-[#15803D] tabular-nums">
+                      <div className="font-mono text-[11px] text-[#15803D] tabular-nums dark:text-emerald-400">
                         Última sincronización:{' '}
                         {moodle.lastSyncedAt
                           ? moodle.lastSyncedAt.slice(0, 16).replace('T', ' ')
@@ -713,7 +867,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           type="button"
                           disabled={!dbConnected || moodleDisconnecting}
                           onClick={() => void handleDisconnectMoodle()}
-                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#FECACA] bg-white px-2.5 py-1.5 text-xs font-medium text-[#DC2626] hover:bg-[#FEF2F2] disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#FECACA] bg-white px-2.5 py-1.5 text-xs font-medium text-[#DC2626] hover:bg-[#FEF2F2] disabled:opacity-50 dark:border-red-500/30 dark:bg-slate-900 dark:text-red-400 dark:hover:bg-red-950/30"
                         >
                           <Unlink className="h-3.5 w-3.5" />
                           <span>Desvincular</span>
@@ -723,19 +877,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   )}
 
                   <form onSubmit={handleConnectMoodle} className="space-y-3">
-                    <label className="flex items-center gap-2 text-[#334155]">
+                    <label className="flex items-center gap-2 text-[#334155] dark:text-slate-300">
                       <input
                         type="checkbox"
                         checked={moodleUseMock}
                         onChange={(e) => setMoodleUseMock(e.target.checked)}
                         disabled={!dbConnected || moodleConnecting}
-                        className="h-4 w-4 rounded border-[#CBD5E1] text-[#2563EB]"
+                        className="h-4 w-4 rounded border-[#CBD5E1] text-[#2563EB] dark:border-slate-600 dark:bg-slate-950"
                       />
                       <span>Modo Simulador (Mock) sin credenciales reales</span>
                     </label>
 
                     <div>
-                      <label className="block font-medium text-[#334155]">
+                      <label className="block font-medium text-[#334155] dark:text-slate-300">
                         Usuario / Cédula UNETI
                       </label>
                       <input
@@ -744,12 +898,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         onChange={(e) => setMoodleUsername(e.target.value)}
                         disabled={!dbConnected || moodleConnecting}
                         placeholder={moodleUseMock ? 'estudiante.uneti' : 'Usuario del campus'}
-                        className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC]"
+                        className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-900"
                       />
                     </div>
 
                     <div>
-                      <label className="block font-medium text-[#334155]">
+                      <label className="block font-medium text-[#334155] dark:text-slate-300">
                         Contraseña del Campus
                       </label>
                       <input
@@ -762,16 +916,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             ? 'No requerida en modo simulador'
                             : 'Solo se usa una vez para obtener el token'
                         }
-                        className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC]"
+                        className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-900"
                       />
                     </div>
 
                     <button
                       type="submit"
                       disabled={!dbConnected || moodleConnecting}
-                      className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50"
+                      className="inline-flex w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
                     >
-                      {moodleConnecting && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB]" />}
+                      {moodleConnecting && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400" />}
                       <span>
                         {moodle?.connected ? 'Reconectar y sincronizar' : 'Conectar y sincronizar UNETI'}
                       </span>
@@ -781,12 +935,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               {/* SECTION 2: MANUAL UPLOADS, BACKUPS & COLLAPSIBLE LEGACY V1.0 */}
-              <div className="space-y-4 rounded-md border border-[#E2E8F0] p-4">
+              <div className="space-y-4 rounded-md border border-[#E2E8F0] p-4 dark:border-slate-800 dark:bg-slate-900/60">
                 <div>
-                  <div className="font-semibold text-[#0F172A]">
+                  <div className="font-semibold text-[#0F172A] dark:text-slate-100">
                     Carga Manual de Datos, Respaldos y Migración
                   </div>
-                  <p className="mt-0.5 text-[11px] text-[#64748B]">
+                  <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
                     Agrega chats JSON de Telegram, audios o PDFs manualmente, o gestiona respaldos completos de tu base.
                   </p>
                 </div>
@@ -795,32 +949,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onNavigateTab('analyzer')}
-                    className="inline-flex items-center justify-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2.5 text-xs font-medium text-[#0F172A] hover:border-[#2563EB] hover:bg-white"
+                    className="inline-flex items-center justify-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2.5 text-xs font-medium text-[#0F172A] hover:border-[#2563EB] hover:bg-white dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:border-blue-500 dark:hover:bg-slate-800"
                   >
-                    <FileJson className="h-4 w-4 text-[#2563EB]" />
+                    <FileJson className="h-4 w-4 text-[#2563EB] dark:text-blue-400" />
                     <span>Importar Chat JSON</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => onNavigateTab('pdfs')}
-                    className="inline-flex items-center justify-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2.5 text-xs font-medium text-[#0F172A] hover:border-[#2563EB] hover:bg-white"
+                    className="inline-flex items-center justify-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2.5 text-xs font-medium text-[#0F172A] hover:border-[#2563EB] hover:bg-white dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:border-blue-500 dark:hover:bg-slate-800"
                   >
-                    <Files className="h-4 w-4 text-[#2563EB]" />
+                    <Files className="h-4 w-4 text-[#2563EB] dark:text-blue-400" />
                     <span>Subir Documento PDF</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => onNavigateTab('audio')}
-                    className="inline-flex items-center justify-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2.5 text-xs font-medium text-[#0F172A] hover:border-[#2563EB] hover:bg-white"
+                    className="inline-flex items-center justify-center gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2.5 text-xs font-medium text-[#0F172A] hover:border-[#2563EB] hover:bg-white dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:border-blue-500 dark:hover:bg-slate-800"
                   >
-                    <Mic className="h-4 w-4 text-[#2563EB]" />
+                    <Mic className="h-4 w-4 text-[#2563EB] dark:text-blue-400" />
                     <span>Subir Audio / Nota de Voz</span>
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4 dark:border-slate-800">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -839,9 +993,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => backupInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
                     >
-                      <Upload className="h-3.5 w-3.5 text-[#2563EB]" />
+                      <Upload className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
                       <span>Importar Respaldo V2 (.zip / .json)</span>
                     </button>
                     <input
@@ -857,7 +1011,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setConfirmResetLocal(true)}
-                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs font-medium text-[#64748B] hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#DC2626]"
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs font-medium text-[#64748B] hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#DC2626] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:border-red-500/40 dark:hover:bg-red-950/30 dark:hover:text-red-400"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
                       <span>Vaciar caché local</span>
@@ -877,7 +1031,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setConfirmResetLocal(false)}
-                        className="rounded-md border border-[#E2E8F0] px-2.5 py-1.5 text-[#475569]"
+                        className="rounded-md border border-[#E2E8F0] px-2.5 py-1.5 text-[#475569] dark:border-slate-700 dark:text-slate-300"
                       >
                         Cancelar
                       </button>
@@ -886,11 +1040,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 {/* Hidden / Collapsible Legacy v1.0 Import */}
-                <div className="border-t border-[#E2E8F0] pt-3">
+                <div className="border-t border-[#E2E8F0] pt-3 dark:border-slate-800">
                   <button
                     type="button"
                     onClick={() => setLegacyExpanded((prev) => !prev)}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#475569] hover:text-[#0F172A]"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#475569] hover:text-[#0F172A] dark:text-slate-400 dark:hover:text-slate-200"
                   >
                     {legacyExpanded ? (
                       <ChevronDown className="h-3.5 w-3.5" />
@@ -901,8 +1055,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
 
                   {legacyExpanded && (
-                    <div className="mt-3 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
-                      <p className="leading-relaxed text-[#475569]">
+                    <div className="mt-3 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 dark:border-slate-700 dark:bg-slate-950">
+                      <p className="leading-relaxed text-[#475569] dark:text-slate-300">
                         Selecciona tu archivo <code className="font-mono">.json</code> o{' '}
                         <code className="font-mono">.zip</code> exportado desde la versión v1.0. Podrás elegir si deseas <strong>Combinar</strong> con tus registros actuales o <strong>Reemplazar</strong> todo el espacio de MongoDB (subiendo automáticamente los PDFs y audios a GridFS).
                       </p>
@@ -910,9 +1064,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => legacyInputRef.current?.click()}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+                          className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
                         >
-                          <Upload className="h-3.5 w-3.5 text-[#2563EB]" />
+                          <Upload className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
                           <span>Seleccionar respaldo v1.0 (.zip / .json)</span>
                         </button>
                         <input
@@ -933,13 +1087,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {/* TAB 2: CUENTA Y SESIÓN */}
           {activeTab === 'cuenta' && (
             <div className="max-w-2xl space-y-5">
-              <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-4">
-                <div className="font-semibold text-[#0F172A]">
+              <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-4 dark:border-slate-700 dark:bg-slate-950">
+                <div className="font-semibold text-[#0F172A] dark:text-slate-100">
                   {userEmail || 'Usuario autenticado'}
                 </div>
-                <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">UID: {userUid}</div>
+                <div className="mt-0.5 font-mono text-[11px] text-[#64748B] dark:text-slate-400">
+                  UID: {userUid}
+                </div>
                 {moodle?.connected && (
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#E2E8F0] pt-2 text-[11px] text-[#334155]">
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#E2E8F0] pt-2 text-[11px] text-[#334155] dark:border-slate-800 dark:text-slate-300">
                     <span>
                       UNETI Moodle vinculado: <strong>{moodle.username}</strong>
                     </span>
@@ -947,7 +1103,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       type="button"
                       disabled={!dbConnected || moodleDisconnecting}
                       onClick={() => void handleDisconnectMoodle()}
-                      className="font-medium text-[#DC2626] hover:underline"
+                      className="font-medium text-[#DC2626] hover:underline dark:text-red-400"
                     >
                       Desvincular UNETI
                     </button>
@@ -955,9 +1111,179 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
               </div>
 
+              {/* Linked Auth Providers */}
+              <div className="space-y-3 rounded-md border border-[#E2E8F0] p-4 dark:border-slate-800 dark:bg-slate-900/60">
+                <div>
+                  <div className="font-semibold text-[#0F172A] dark:text-slate-100">
+                    Métodos de inicio de sesión vinculados
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                    Combina Google y Correo/Contraseña sobre el mismo UID para entrar a tu espacio con cualquiera de los dos.
+                  </p>
+                </div>
+
+                <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] bg-[#F8FAFC] dark:divide-slate-800 dark:border-slate-700 dark:bg-slate-950">
+                  {/* Google Provider Row */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3">
+                    <div>
+                      <div className="font-medium text-[#0F172A] dark:text-slate-100">Google</div>
+                      <div className="text-[11px] text-[#64748B] dark:text-slate-400">
+                        {hasGoogleLinked
+                          ? 'Vinculado a esta cuenta'
+                          : 'No vinculado todavía'}
+                      </div>
+                    </div>
+                    {hasGoogleLinked ? (
+                      <span className="font-mono text-[11px] font-semibold text-[#166534] dark:text-emerald-400">
+                        Activo
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={linkingMethod !== null}
+                        onClick={() => void handleLinkGoogleAccount()}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                      >
+                        {linkingMethod === 'google' && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400" />
+                        )}
+                        <span>Vincular cuenta de Google</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Email/Password Provider Row */}
+                  <div className="space-y-3 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-medium text-[#0F172A] dark:text-slate-100">
+                          Correo y contraseña
+                        </div>
+                        <div className="text-[11px] text-[#64748B] dark:text-slate-400">
+                          {hasPasswordLinked
+                            ? isEmailVerified
+                              ? 'Vinculado · Correo verificado'
+                              : 'Vinculado · Verificación de correo pendiente'
+                            : 'No tienes contraseña registrada para este correo'}
+                        </div>
+                      </div>
+                      {hasPasswordLinked ? (
+                        <span className="font-mono text-[11px] font-semibold text-[#166534] dark:text-emerald-400">
+                          Activo
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={linkingMethod !== null || !userEmail}
+                          onClick={() => {
+                            setShowAddPasswordForm((prev) => !prev);
+                            clearFeedback();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <KeyRound className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
+                          <span>
+                            {showAddPasswordForm ? 'Ocultar formulario' : 'Agregar contraseña'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {hasPasswordLinked && !isEmailVerified && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#FDE68A] bg-[#FFFBEB] p-2.5 text-[11px] text-[#92400E] dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-300">
+                        <span>
+                          Verifica tu correo para evitar que Firebase desactive tu contraseña si inicias sesión con Google por primera vez.
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={linkingMethod !== null}
+                            onClick={() => void handleResendVerification()}
+                            className="rounded border border-[#F59E0B] bg-white px-2.5 py-1 font-medium text-[#92400E] hover:bg-[#FEF3C7] disabled:opacity-50 dark:border-amber-500/50 dark:bg-slate-900 dark:text-amber-300 dark:hover:bg-amber-950/50"
+                          >
+                            {linkingMethod === 'verify'
+                              ? 'Enviando...'
+                              : 'Reenviar verificación'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={linkingMethod !== null}
+                            onClick={() => void handleRefreshVerificationState()}
+                            className="font-medium text-[#92400E] underline hover:text-[#78350F] dark:text-amber-300 dark:hover:text-amber-200"
+                          >
+                            {linkingMethod === 'refresh' ? 'Revisando...' : 'Actualizar estado'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {!hasPasswordLinked && showAddPasswordForm && (
+                      <form
+                        onSubmit={handleLinkPasswordAccount}
+                        className="grid grid-cols-1 gap-3 rounded border border-[#E2E8F0] bg-white p-3 dark:border-slate-700 dark:bg-slate-900 sm:grid-cols-2"
+                      >
+                        <div>
+                          <label className="block font-medium text-[#334155] dark:text-slate-300">
+                            Nueva contraseña
+                          </label>
+                          <input
+                            type="password"
+                            required
+                            minLength={6}
+                            value={linkNewPassword}
+                            onChange={(e) => setLinkNewPassword(e.target.value)}
+                            disabled={linkingMethod !== null}
+                            placeholder="Mínimo 6 caracteres"
+                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs text-[#0F172A] focus:border-[#2563EB] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:bg-slate-950"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-medium text-[#334155] dark:text-slate-300">
+                            Confirmar contraseña
+                          </label>
+                          <input
+                            type="password"
+                            required
+                            minLength={6}
+                            value={linkConfirmPassword}
+                            onChange={(e) => setLinkConfirmPassword(e.target.value)}
+                            disabled={linkingMethod !== null}
+                            placeholder="Repite la contraseña"
+                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs text-[#0F172A] focus:border-[#2563EB] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:bg-slate-950"
+                          />
+                        </div>
+                        <div className="flex items-center justify-end gap-2 sm:col-span-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowAddPasswordForm(false);
+                              setLinkNewPassword('');
+                              setLinkConfirmPassword('');
+                            }}
+                            className="rounded-md border border-[#E2E8F0] px-3 py-1.5 text-[#475569] hover:bg-[#F8FAFC] dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={linkingMethod !== null}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-[#2563EB] px-3 py-1.5 font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+                          >
+                            {linkingMethod === 'password' && (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            )}
+                            <span>Guardar contraseña</span>
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               <form onSubmit={handleSavePreferences} className="space-y-3">
                 <div>
-                  <label className="block font-medium text-[#334155]">
+                  <label className="block font-medium text-[#334155] dark:text-slate-300">
                     Nombre visible en la plataforma
                   </label>
                   <input
@@ -966,7 +1292,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onChange={(e) => setDisplayName(e.target.value)}
                     disabled={!dbConnected || savingPrefs}
                     placeholder="Tu nombre o alias académico"
-                    className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-sm text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC]"
+                    className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-sm text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-900"
                   />
                 </div>
 
@@ -982,13 +1308,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </form>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4 dark:border-slate-800">
                 {!confirmWipeCloud ? (
                   <button
                     type="button"
                     disabled={!dbConnected}
                     onClick={() => setConfirmWipeCloud(true)}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#FECACA] bg-white px-3.5 py-2 font-medium text-[#DC2626] hover:bg-[#FEF2F2] disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#FECACA] bg-white px-3.5 py-2 font-medium text-[#DC2626] hover:bg-[#FEF2F2] disabled:opacity-50 dark:border-red-500/30 dark:bg-slate-950 dark:text-red-400 dark:hover:bg-red-950/30"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     <span>Eliminar todos mis datos en la nube</span>
@@ -1007,7 +1333,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setConfirmWipeCloud(false)}
-                      className="rounded-md border border-[#E2E8F0] px-3 py-2 text-[#475569]"
+                      className="rounded-md border border-[#E2E8F0] px-3 py-2 text-[#475569] dark:border-slate-700 dark:text-slate-300"
                     >
                       Cancelar
                     </button>
@@ -1017,7 +1343,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   onClick={() => void onSignOut()}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-4 py-2 font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-4 py-2 font-medium text-[#0F172A] hover:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                   <span>Cerrar sesión</span>
@@ -1029,30 +1355,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {/* TAB 3: PREFERENCIAS Y DETALLES TÉCNICOS */}
           {activeTab === 'preferencias' && (
             <div className="max-w-3xl space-y-6">
+              {onToggleTheme && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#E2E8F0] p-4 dark:border-slate-800 dark:bg-slate-900/60">
+                  <div>
+                    <div className="font-semibold text-[#0F172A] dark:text-slate-100">
+                      Apariencia de la interfaz
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                      Modo oscuro activado por defecto. Puedes cambiar a modo claro en cualquier momento.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onToggleTheme}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
+                  >
+                    {theme === 'dark' ? (
+                      <Sun className="h-3.5 w-3.5 text-amber-400" />
+                    ) : (
+                      <Moon className="h-3.5 w-3.5 text-[#2563EB]" />
+                    )}
+                    <span>{theme === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}</span>
+                  </button>
+                </div>
+              )}
+
               <form
                 onSubmit={handleSavePreferences}
-                className="space-y-3 rounded-md border border-[#E2E8F0] p-4"
+                className="space-y-3 rounded-md border border-[#E2E8F0] p-4 dark:border-slate-800 dark:bg-slate-900/60"
               >
-                <div className="font-semibold text-[#0F172A]">Preferencias Generales</div>
+                <div className="font-semibold text-[#0F172A] dark:text-slate-100">
+                  Preferencias Generales
+                </div>
 
-                <label className="flex items-center gap-2 text-[#334155]">
+                <label className="flex items-center gap-2 text-[#334155] dark:text-slate-300">
                   <input
                     type="checkbox"
                     checked={compactMode}
                     onChange={(e) => setCompactMode(e.target.checked)}
                     disabled={!dbConnected || savingPrefs}
-                    className="h-4 w-4 rounded border-[#CBD5E1] text-[#2563EB]"
+                    className="h-4 w-4 rounded border-[#CBD5E1] text-[#2563EB] dark:border-slate-600 dark:bg-slate-950"
                   />
                   <span>Preferir vista compacta en tablas académicas</span>
                 </label>
 
-                <label className="flex items-center gap-2 text-[#334155]">
+                <label className="flex items-center gap-2 text-[#334155] dark:text-slate-300">
                   <input
                     type="checkbox"
                     checked={autoConnectServer}
                     onChange={(e) => setAutoConnectServer(e.target.checked)}
                     disabled={!dbConnected || savingPrefs}
-                    className="h-4 w-4 rounded border-[#CBD5E1] text-[#2563EB]"
+                    className="h-4 w-4 rounded border-[#CBD5E1] text-[#2563EB] dark:border-slate-600 dark:bg-slate-950"
                   />
                   <span>Verificar estado del servidor automáticamente al iniciar</span>
                 </label>
@@ -1069,24 +1422,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </form>
 
-              <div className="space-y-3 rounded-md border border-[#E2E8F0] p-4">
-                <div className="font-semibold text-[#0F172A]">
+              <div className="space-y-3 rounded-md border border-[#E2E8F0] p-4 dark:border-slate-800 dark:bg-slate-900/60">
+                <div className="font-semibold text-[#0F172A] dark:text-slate-100">
                   Aplicación Web Progresiva (PWA)
                 </div>
-                <p className="text-[11px] text-[#64748B]">
+                <p className="text-[11px] text-[#64748B] dark:text-slate-400">
                   Instala UNETI Tracker V2.0.0 en tu escritorio o teléfono para abrir el último reporte guardado aun sin conexión a internet.
                 </p>
                 <PWAInstallButton />
               </div>
 
-              <div className="space-y-4 rounded-md border border-[#E2E8F0] p-4">
+              <div className="space-y-4 rounded-md border border-[#E2E8F0] p-4 dark:border-slate-800 dark:bg-slate-900/60">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="flex items-center gap-1.5 font-semibold text-[#0F172A]">
-                      <Database className="h-4 w-4 text-[#2563EB]" />
+                    <div className="flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      <Database className="h-4 w-4 text-[#2563EB] dark:text-blue-400" />
                       <span>Detalles Técnicos (V2.0.0)</span>
                     </div>
-                    <p className="mt-0.5 text-[11px] text-[#64748B]">
+                    <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
                       Estado de conectividad y conteo de elementos almacenados en tu espacio.
                     </p>
                   </div>
@@ -1095,21 +1448,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     disabled={checkingHealth}
                     onClick={() => void onPingServer()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
                   >
                     {checkingHealth ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB]" />
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400" />
                     ) : (
-                      <RefreshCw className="h-3.5 w-3.5 text-[#2563EB]" />
+                      <RefreshCw className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
                     )}
                     <span>Reconectar / Verificar servidor</span>
                   </button>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3 font-mono text-[11px] tabular-nums sm:grid-cols-3">
-                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
-                    <div className="text-[#64748B]">Servidor</div>
-                    <div className="mt-0.5 font-semibold text-[#0F172A]">
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="text-[#64748B] dark:text-slate-400">Servidor</div>
+                    <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
                       {serverOnline
                         ? healthStatus?.latencyMs
                           ? `En línea · ${healthStatus.latencyMs} ms`
@@ -1117,29 +1470,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         : 'Desconectado'}
                     </div>
                   </div>
-                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
-                    <div className="text-[#64748B]">MongoDB</div>
-                    <div className="mt-0.5 font-semibold text-[#0F172A]">
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="text-[#64748B] dark:text-slate-400">MongoDB</div>
+                    <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
                       {dbConnected ? 'Conectado' : 'Sin conexión'}
                     </div>
                   </div>
-                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
-                    <div className="text-[#64748B]">Chats / Materias</div>
-                    <div className="mt-0.5 font-semibold text-[#0F172A]">
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="text-[#64748B] dark:text-slate-400">Chats / Materias</div>
+                    <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
                       {counts.chats} / {counts.courses}
                     </div>
                   </div>
-                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
-                    <div className="text-[#64748B]">Audios</div>
-                    <div className="mt-0.5 font-semibold text-[#0F172A]">{counts.audios}</div>
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="text-[#64748B] dark:text-slate-400">Audios</div>
+                    <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      {counts.audios}
+                    </div>
                   </div>
-                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
-                    <div className="text-[#64748B]">Documentos PDF</div>
-                    <div className="mt-0.5 font-semibold text-[#0F172A]">{counts.pdfs}</div>
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="text-[#64748B] dark:text-slate-400">Documentos PDF</div>
+                    <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      {counts.pdfs}
+                    </div>
                   </div>
-                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
-                    <div className="text-[#64748B]">Hilos de Consulta</div>
-                    <div className="mt-0.5 font-semibold text-[#0F172A]">{counts.threads}</div>
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="text-[#64748B] dark:text-slate-400">Hilos de Consulta</div>
+                    <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      {counts.threads}
+                    </div>
                   </div>
                 </div>
               </div>

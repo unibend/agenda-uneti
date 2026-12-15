@@ -279,21 +279,21 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Action Header */}
-      <div className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+      <div className="rounded-lg border border-[#E2E8F0] bg-white p-5 dark:border-[#1F2937] dark:bg-[#111827]">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <div className="flex items-center gap-2 text-xs font-medium text-[#64748B]">
-              <Mic className="h-3.5 w-3.5 text-[#2563EB]" />
+            <div className="flex items-center gap-2 text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
+              <Mic className="h-3.5 w-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
               <span>Motor STT activo: {sttLabel}</span>
               <span>·</span>
               <span className="font-mono tabular-nums">
                 {transcribedCount}/{audios.length} transcritos y guardados
               </span>
             </div>
-            <h2 className="mt-1 font-display text-lg font-bold text-[#0F172A]">
+            <h2 className="mt-1 font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
               Notas de Voz Docentes y Audios Subidos ({audios.length})
             </h2>
-            <p className="mt-0.5 text-xs text-[#475569]">
+            <p className="mt-0.5 text-xs text-[#475569] dark:text-[#94A3B8]">
               Los audios subidos aquí se almacenan en MongoDB GridFS + caché local, aparecen en el corpus y cuentan al regenerar los reportes.
             </p>
           </div>
@@ -320,12 +320,12 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
         </div>
 
         {/* Upload New Audio Toolbar */}
-        <div className="mt-4 flex flex-col gap-2.5 border-t border-[#E2E8F0] pt-4 md:flex-row md:items-center">
+        <div className="mt-4 flex flex-col gap-2.5 border-t border-[#E2E8F0] pt-4 dark:border-[#1F2937] md:flex-row md:items-center">
           <select
             value={uploadCourseId}
             onChange={(e) => setUploadCourseId(e.target.value)}
             aria-label="Materia del audio nuevo"
-            className="rounded-md border border-[#E2E8F0] bg-white px-2.5 py-2 text-xs font-medium text-[#0F172A] focus:border-[#2563EB] focus:outline-none"
+            className="rounded-md border border-[#E2E8F0] bg-white px-2.5 py-2 text-xs font-medium text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9]"
           >
             <option value="general">General / Sin materia</option>
             {courses.map((c) => (
@@ -340,14 +340,14 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
             value={uploadSpeaker}
             onChange={(e) => setUploadSpeaker(e.target.value)}
             placeholder="Hablante opcional (ej. Prof. Daniel Rivero)"
-            className="flex-1 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#2563EB] focus:bg-white focus:outline-none"
+            className="flex-1 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#2563EB] focus:bg-white focus:outline-none dark:border-[#334155] dark:bg-[#0F172A] dark:text-[#F1F5F9] dark:placeholder:text-[#64748B] dark:focus:bg-[#0F172A]"
           />
 
-          <label className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]">
+          <label className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]">
             {customLoading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB]" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
             ) : (
-              <Upload className="h-3.5 w-3.5 text-[#475569]" />
+              <Upload className="h-3.5 w-3.5 text-[#475569] dark:text-[#94A3B8]" />
             )}
             <span>
               {customLoading
@@ -365,15 +365,15 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
         </div>
 
         {customError && (
-          <div className="mt-3 flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
+          <div className="mt-3 flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B] dark:border-[#7F1D1D] dark:bg-[#450A0A]/60 dark:text-[#FCA5A5]">
             <AlertCircle className="h-3.5 w-3.5 shrink-0" />
             <span>{customError}</span>
           </div>
         )}
 
         {pendingRegeneration && (
-          <div className="mt-3 flex flex-col gap-2 rounded-md border border-[#BFDBFE] bg-[#EFF6FF] px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
-            <span className="text-xs font-medium text-[#1E40AF]">
+          <div className="mt-3 flex flex-col gap-2 rounded-md border border-[#BFDBFE] bg-[#EFF6FF] px-3.5 py-2.5 dark:border-[#1E3A8A] dark:bg-[#172554]/50 sm:flex-row sm:items-center sm:justify-between">
+            <span className="text-xs font-medium text-[#1E40AF] dark:text-[#BFDBFE]">
               Se agregaron o transcribieron audios recientemente. Regenera el reporte para reflejarlos en entregas y conflictos.
             </span>
             <button
@@ -395,7 +395,7 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
 
       {/* Voice Note Cards */}
       {audios.length === 0 ? (
-        <div className="rounded-lg border border-[#E2E8F0] bg-white p-8 text-center text-sm text-[#64748B]">
+        <div className="rounded-lg border border-[#E2E8F0] bg-white p-8 text-center text-sm text-[#64748B] dark:border-[#1F2937] dark:bg-[#111827] dark:text-[#94A3B8]">
           No hay notas de voz cargadas todavía. Sube un archivo de audio o importa un respaldo.
         </div>
       ) : (
@@ -408,14 +408,14 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
             return (
               <div
                 key={note.id}
-                className="rounded-lg border border-[#E2E8F0] bg-white p-5"
+                className="rounded-lg border border-[#E2E8F0] bg-white p-5 dark:border-[#1F2937] dark:bg-[#111827]"
               >
                 <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
                   <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#64748B]">
-                      <span className="font-semibold text-[#2563EB]">{note.courseName}</span>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#64748B] dark:text-[#94A3B8]">
+                      <span className="font-semibold text-[#2563EB] dark:text-[#60A5FA]">{note.courseName}</span>
                       <span>·</span>
-                      <span className="font-medium text-[#0F172A]">{note.speaker}</span>
+                      <span className="font-medium text-[#0F172A] dark:text-[#F1F5F9]">{note.speaker}</span>
                       <span>·</span>
                       <span className="font-mono tabular-nums">{note.recordedAt}</span>
                       <span>·</span>
@@ -427,7 +427,7 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
                         {note.isCustom ? 'Subido por usuario' : `Msg ${note.telegramMsgId}`}
                       </span>
                     </div>
-                    <p className="text-sm font-medium text-[#0F172A]">
+                    <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F5F9]">
                       {note.verifiedSummary}
                     </p>
                   </div>
@@ -437,12 +437,12 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
                       type="button"
                       disabled={isLoading || batchRunning}
                       onClick={() => void transcribeVoiceNote(note)}
-                      className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] transition-colors hover:border-[#2563EB] hover:text-[#2563EB] disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] transition-colors hover:border-[#2563EB] hover:text-[#2563EB] disabled:opacity-50 dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:border-[#3B82F6] dark:hover:text-[#60A5FA]"
                     >
                       {isLoading ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB]" />
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
                       ) : (
-                        <Play className="h-3.5 w-3.5 text-[#2563EB]" />
+                        <Play className="h-3.5 w-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
                       )}
                       <span>
                         {isLoading
@@ -457,7 +457,7 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
                       type="button"
                       onClick={() => void onDeleteAudioRecord(note.id)}
                       title="Eliminar audio"
-                      className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#64748B] hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#DC2626]"
+                      className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#64748B] hover:border-[#FECACA] hover:bg-[#FEF2F2] hover:text-[#DC2626] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#94A3B8] dark:hover:border-[#7F1D1D] dark:hover:bg-[#450A0A]/50 dark:hover:text-[#F87171]"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -465,9 +465,9 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
                 </div>
 
                 {/* Audio Player + Extracted Key Points */}
-                <div className="mt-4 grid grid-cols-1 gap-4 border-t border-[#E2E8F0] pt-4 lg:grid-cols-12">
+                <div className="mt-4 grid grid-cols-1 gap-4 border-t border-[#E2E8F0] pt-4 dark:border-[#1F2937] lg:grid-cols-12">
                   <div className="lg:col-span-5">
-                    <div className="text-xs font-medium text-[#64748B]">
+                    <div className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
                       Audio ({note.filename})
                     </div>
                     {audioSrc ? (
@@ -477,20 +477,20 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
                         hasLocalDataUrl={Boolean(note.audioDataUrl)}
                       />
                     ) : (
-                      <p className="mt-2 text-xs text-[#94A3B8]">
+                      <p className="mt-2 text-xs text-[#94A3B8] dark:text-[#64748B]">
                         Archivo binario no adjunto en este registro.
                       </p>
                     )}
                   </div>
 
                   <div className="lg:col-span-7">
-                    <div className="text-xs font-medium text-[#64748B]">
+                    <div className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
                       Puntos clave detectados
                     </div>
-                    <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-[#334155]">
+                    <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-[#334155] dark:text-[#CBD5E1]">
                       {note.extractedPoints.map((pt, i) => (
                         <li key={i} className="flex items-start gap-2">
-                          <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[#64748B]" />
+                          <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-[#64748B] dark:bg-[#94A3B8]" />
                           <span>{pt}</span>
                         </li>
                       ))}
@@ -499,22 +499,22 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
                 </div>
 
                 {errMsg && (
-                  <div className="mt-3 flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
+                  <div className="mt-3 flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B] dark:border-[#7F1D1D] dark:bg-[#450A0A]/60 dark:text-[#FCA5A5]">
                     <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                     <span>{errMsg}</span>
                   </div>
                 )}
 
                 {note.transcript && (
-                  <div className="mt-4 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+                  <div className="mt-4 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 dark:border-[#334155] dark:bg-[#0F172A]">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="text-xs font-semibold text-[#0F172A]">
+                      <div className="text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
                         Transcripción literal ({note.transcriptModel || sttProvider})
                       </div>
                       <button
                         type="button"
                         onClick={() => void copyText(note.id, note.transcript || '')}
-                        className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-medium text-[#2563EB] hover:underline"
+                        className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-medium text-[#2563EB] hover:underline dark:text-[#60A5FA]"
                       >
                         {copiedId === note.id ? (
                           <Check className="h-3.5 w-3.5" />
@@ -524,7 +524,7 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
                         <span>{copiedId === note.id ? 'Copiado' : 'Copiar texto'}</span>
                       </button>
                     </div>
-                    <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[#1E293B]">
+                    <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[#1E293B] dark:text-[#E2E8F0]">
                       {note.transcript}
                     </p>
                   </div>

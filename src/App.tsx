@@ -14,12 +14,15 @@ import {
   Menu,
   MessageSquareText,
   Mic,
+  Moon,
   Printer,
   RefreshCw,
   Settings,
+  Sun,
   User as UserIcon,
   X,
 } from 'lucide-react';
+import { useTheme } from './hooks/useTheme';
 import { AskCorpusView } from './components/AskCorpusView';
 import { AudioTranscriberView } from './components/AudioTranscriberView';
 import { ChatAnalyzerView } from './components/ChatAnalyzerView';
@@ -115,9 +118,12 @@ const VIEW_TITLE: Record<ActiveTab, string> = {
 };
 
 export default function App() {
+  const { theme, toggleTheme } = useTheme();
   const [authLoading, setAuthLoading] = useState(true);
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authProviders, setAuthProviders] = useState<string[]>([]);
+  const [authEmailVerified, setAuthEmailVerified] = useState(false);
   const [userConfig, setUserConfig] = useState<PublicUserConfigSummary | null>(null);
   const [moodleSnapshot, setMoodleSnapshot] = useState<MoodleSnapshotPayload | null>(null);
   const [hostGeminiFallbackEnabled, setHostGeminiFallbackEnabled] = useState(false);
@@ -179,6 +185,14 @@ export default function App() {
     }
   }, []);
 
+  const handleAuthMethodsChanged = useCallback(
+    (next: { providers: string[]; emailVerified: boolean }) => {
+      setAuthProviders(next.providers);
+      setAuthEmailVerified(next.emailVerified);
+    },
+    []
+  );
+
   useEffect(() => {
     let active = true;
     let unsubscribeAuth = () => {};
@@ -204,6 +218,8 @@ export default function App() {
         unsubscribeAuth = onAuthStateChange((user) => {
           if (!active) return;
           setAuthUser(user);
+          setAuthProviders(user ? user.providerData.map((p) => p.providerId) : []);
+          setAuthEmailVerified(Boolean(user?.emailVerified));
           setAuthLoading(false);
         });
       })
@@ -740,9 +756,9 @@ export default function App() {
 
   if (authLoading) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#F8FAFC] text-[#0F172A]">
-        <Loader2 className="h-6 w-6 animate-spin text-[#2563EB]" />
-        <p className="text-sm font-medium text-[#475569]">Verificando sesión...</p>
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B1120] dark:text-[#F1F5F9]">
+        <Loader2 className="h-6 w-6 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
+        <p className="text-sm font-medium text-[#475569] dark:text-[#94A3B8]">Verificando sesión...</p>
       </div>
     );
   }
@@ -756,6 +772,10 @@ export default function App() {
           healthStatus={healthStatus}
           checkingHealth={checkingHealth}
           onPingServer={handlePingServer}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          pwaBannerDismissed={pwaBannerDismissed}
+          onDismissPwaBanner={handleDismissPwaBanner}
         />
       </>
     );
@@ -763,9 +783,9 @@ export default function App() {
 
   if (!hydrated) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#F8FAFC] text-[#0F172A]">
-        <Loader2 className="h-6 w-6 animate-spin text-[#2563EB]" />
-        <p className="text-sm font-medium text-[#475569]">
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B1120] dark:text-[#F1F5F9]">
+        <Loader2 className="h-6 w-6 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
+        <p className="text-sm font-medium text-[#475569] dark:text-[#94A3B8]">
           Cargando tu espacio académico...
         </p>
       </div>
@@ -797,15 +817,15 @@ export default function App() {
   const renderSidebarContent = () => (
     <div className="flex h-full flex-col justify-between overflow-y-auto">
       <div>
-        <div className="flex items-center gap-2.5 border-b border-[#E2E8F0] px-4 py-4">
+        <div className="flex items-center gap-2.5 border-b border-[#E2E8F0] px-4 py-4 dark:border-[#1F2937]">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[#2563EB] text-white">
             <GraduationCap className="h-4 w-4" />
           </div>
           <div className="min-w-0">
-            <div className="truncate font-display text-sm font-bold text-[#0F172A]">
+            <div className="truncate font-display text-sm font-bold text-[#0F172A] dark:text-[#F1F5F9]">
               UNETI Tracker V2
             </div>
-            <div className="truncate text-[11px] text-[#64748B]">
+            <div className="truncate text-[11px] text-[#64748B] dark:text-[#94A3B8]">
               {reportState.courses.length} materias registradas
             </div>
           </div>
@@ -833,18 +853,22 @@ export default function App() {
                 }}
                 className={`flex w-full items-center justify-between gap-2 whitespace-nowrap rounded-md px-3 py-2 text-left text-xs font-medium transition-colors ${
                   active
-                    ? 'bg-[#EFF6FF] text-[#1D4ED8]'
-                    : 'text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+                    ? 'bg-[#EFF6FF] text-[#1D4ED8] dark:bg-[#172554]/70 dark:text-[#93C5FD]'
+                    : 'text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A] dark:text-[#94A3B8] dark:hover:bg-[#1E293B] dark:hover:text-[#F1F5F9]'
                 }`}
               >
                 <span className="flex min-w-0 items-center gap-2.5">
                   <Icon
-                    className={`h-4 w-4 shrink-0 ${active ? 'text-[#2563EB]' : 'text-[#64748B]'}`}
+                    className={`h-4 w-4 shrink-0 ${
+                      active
+                        ? 'text-[#2563EB] dark:text-[#60A5FA]'
+                        : 'text-[#64748B] dark:text-[#94A3B8]'
+                    }`}
                   />
                   <span className="truncate">{label}</span>
                 </span>
                 {countBadge !== null && countBadge > 0 && (
-                  <span className="shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums">
+                  <span className="shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums dark:text-[#94A3B8]">
                     {countBadge}
                   </span>
                 )}
@@ -853,12 +877,12 @@ export default function App() {
           })}
         </nav>
 
-        <div className="border-t border-[#E2E8F0] px-4 py-3.5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+        <div className="border-t border-[#E2E8F0] px-4 py-3.5 dark:border-[#1F2937]">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8]">
             Acceso Rápido Materias
           </div>
           {reportState.courses.length === 0 ? (
-            <p className="mt-2 text-[11px] leading-relaxed text-[#94A3B8]">
+            <p className="mt-2 text-[11px] leading-relaxed text-[#94A3B8] dark:text-[#64748B]">
               Sin materias todavía. Importa chats, PDFs o sincroniza UNETI Moodle.
             </p>
           ) : (
@@ -872,12 +896,12 @@ export default function App() {
                     onClick={() => handleJumpToCourse(c.id)}
                     className={`flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs transition-colors ${
                       isCurrent
-                        ? 'bg-[#F1F5F9] font-semibold text-[#0F172A]'
-                        : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+                        ? 'bg-[#F1F5F9] font-semibold text-[#0F172A] dark:bg-[#1E293B] dark:text-[#F1F5F9]'
+                        : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A] dark:text-[#94A3B8] dark:hover:bg-[#1E293B]/60 dark:hover:text-[#F1F5F9]'
                     }`}
                   >
                     <span className="truncate">{c.name}</span>
-                    <span className="ml-2 shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums">
+                    <span className="ml-2 shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums dark:text-[#94A3B8]">
                       {c.messageCount}
                     </span>
                   </button>
@@ -888,18 +912,31 @@ export default function App() {
         </div>
       </div>
 
-      <div className="space-y-1.5 border-t border-[#E2E8F0] px-4 py-3.5 text-[11px] text-[#64748B]">
+      <div className="space-y-2.5 border-t border-[#E2E8F0] px-4 py-3.5 text-[11px] text-[#64748B] dark:border-[#1F2937] dark:text-[#94A3B8]">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          className="flex w-full items-center justify-between rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]"
+        >
+          <span>{theme === 'dark' ? 'Tema oscuro' : 'Tema claro'}</span>
+          {theme === 'dark' ? (
+            <Sun className="h-3.5 w-3.5 text-[#FBBF24]" />
+          ) : (
+            <Moon className="h-3.5 w-3.5 text-[#2563EB]" />
+          )}
+        </button>
+
         <div className="flex items-center justify-between">
-          <span className="flex items-center gap-1.5 font-semibold text-[#0F172A]">
-            <Database className="h-3.5 w-3.5 text-[#2563EB]" />
+          <span className="flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+            <Database className="h-3.5 w-3.5 text-[#2563EB] dark:text-[#60A5FA]" />
             <span>{dbOnline ? 'MongoDB + Caché' : 'Caché Local (PWA)'}</span>
           </span>
-          <span className="font-mono text-[11px] text-[#475569] tabular-nums">
+          <span className="font-mono text-[11px] text-[#475569] tabular-nums dark:text-[#94A3B8]">
             v{reportState.version}
           </span>
         </div>
 
-        <div className="text-[11px] text-[#64748B] tabular-nums">
+        <div className="text-[11px] text-[#64748B] tabular-nums dark:text-[#94A3B8]">
           {chats.length} chats · {audios.length} audios · {pdfs.length} PDFs
         </div>
       </div>
@@ -907,24 +944,24 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A]">
+    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B1120] dark:text-[#F1F5F9]">
       <OfflineIndicator />
-      <aside className="no-print fixed inset-y-0 left-0 z-30 hidden w-[256px] border-r border-[#E2E8F0] bg-white lg:block">
+      <aside className="no-print fixed inset-y-0 left-0 z-30 hidden w-[256px] border-r border-[#E2E8F0] bg-white dark:border-[#1F2937] dark:bg-[#111827] lg:block">
         {renderSidebarContent()}
       </aside>
 
       {mobileMenuOpen && (
         <div className="no-print fixed inset-0 z-40 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-[#0F172A]/40"
+            className="fixed inset-0 bg-[#0F172A]/60"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative z-50 w-[268px] border-r border-[#E2E8F0] bg-white">
+          <aside className="relative z-50 w-[268px] border-r border-[#E2E8F0] bg-white dark:border-[#1F2937] dark:bg-[#111827]">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(false)}
               aria-label="Cerrar menú"
-              className="absolute right-3 top-3 rounded p-1 text-[#64748B] hover:bg-[#F1F5F9]"
+              className="absolute right-3 top-3 rounded p-1 text-[#64748B] hover:bg-[#F1F5F9] dark:text-[#94A3B8] dark:hover:bg-[#1E293B]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -934,22 +971,22 @@ export default function App() {
       )}
 
       <div className="lg:pl-[256px]">
-        <header className="no-print sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-[#E2E8F0] bg-white/95 px-4 backdrop-blur-sm md:px-6">
+        <header className="no-print sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-[#E2E8F0] bg-white/95 px-4 backdrop-blur-sm dark:border-[#1F2937] dark:bg-[#111827]/95 md:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Abrir navegación"
-              className="rounded-md p-1.5 text-[#475569] hover:bg-[#F1F5F9] lg:hidden"
+              className="rounded-md p-1.5 text-[#475569] hover:bg-[#F1F5F9] dark:text-[#94A3B8] dark:hover:bg-[#1E293B] lg:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
 
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-xs text-[#64748B]">
+              <div className="flex items-center gap-1.5 text-xs text-[#64748B] dark:text-[#94A3B8]">
                 <span>UNETI V2.0.0</span>
                 <span>/</span>
-                <span className="truncate font-medium text-[#0F172A]">
+                <span className="truncate font-medium text-[#0F172A] dark:text-[#F1F5F9]">
                   {VIEW_TITLE[activeTab]}
                 </span>
               </div>
@@ -963,10 +1000,10 @@ export default function App() {
               onClick={() => void handlePingServer()}
               disabled={checkingHealth}
               title="Haz clic para verificar o despertar la conexión con el servidor y MongoDB"
-              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] transition-colors hover:bg-[#F8FAFC] disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] transition-colors hover:bg-[#F8FAFC] disabled:opacity-60 dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]"
             >
               {checkingHealth ? (
-                <Loader2 className="h-3 w-3 animate-spin text-[#2563EB]" />
+                <Loader2 className="h-3 w-3 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
               ) : (
                 <span
                   className={`h-2 w-2 rounded-full ${
@@ -994,7 +1031,7 @@ export default function App() {
               className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-60 ${
                 pendingRegeneration
                   ? 'bg-[#D97706] text-white hover:bg-[#B45309]'
-                  : 'border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F8FAFC]'
+                  : 'border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F8FAFC] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]'
               }`}
             >
               {regenerating ? (
@@ -1036,9 +1073,9 @@ export default function App() {
               type="button"
               onClick={() => setActiveTab('settings')}
               title="Ir a Configuración y Cuenta"
-              className="inline-flex max-w-[160px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+              className="inline-flex max-w-[160px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]"
             >
-              <UserIcon className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" />
+              <UserIcon className="h-3.5 w-3.5 shrink-0 text-[#2563EB] dark:text-[#60A5FA]" />
               <span className="truncate">{userLabel}</span>
             </button>
           </div>
@@ -1047,7 +1084,7 @@ export default function App() {
         {(bannerError || bannerNotice) && (
           <div className="no-print mx-auto max-w-[1280px] px-4 pt-4 md:px-6">
             {bannerError && (
-              <div className="flex items-start justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-xs text-[#991B1B]">
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-xs text-[#991B1B] dark:border-[#7F1D1D] dark:bg-[#450A0A]/70 dark:text-[#FCA5A5]">
                 <div className="flex items-start gap-2">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>{bannerError}</span>
@@ -1055,14 +1092,14 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setBannerError(null)}
-                  className="shrink-0 text-[#991B1B] hover:opacity-75"
+                  className="shrink-0 text-[#991B1B] hover:opacity-75 dark:text-[#FCA5A5]"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
             )}
             {bannerNotice && !bannerError && (
-              <div className="flex items-start justify-between gap-3 rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-4 py-2.5 text-xs text-[#166534]">
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-4 py-2.5 text-xs text-[#166534] dark:border-[#14532D] dark:bg-[#052E16]/70 dark:text-[#86EFAC]">
                 <div className="flex items-start gap-2">
                   <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>{bannerNotice}</span>
@@ -1070,7 +1107,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setBannerNotice(null)}
-                  className="shrink-0 text-[#166534] hover:opacity-75"
+                  className="shrink-0 text-[#166534] hover:opacity-75 dark:text-[#86EFAC]"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1190,6 +1227,8 @@ export default function App() {
             <SettingsView
               userEmail={authUser.email || ''}
               userUid={authUser.uid}
+              authProviders={authProviders}
+              emailVerified={authEmailVerified}
               dbConnected={dbOnline}
               hostGeminiFallbackEnabled={hostGeminiFallbackEnabled}
               healthStatus={healthStatus}
@@ -1204,7 +1243,10 @@ export default function App() {
                 courses: reportState.courses.length,
               }}
               exportingBackup={exportingBackup}
+              theme={theme}
+              onToggleTheme={toggleTheme}
               onPingServer={handlePingServer}
+              onAuthMethodsChanged={handleAuthMethodsChanged}
               onConfigUpdated={(next) => {
                 setUserConfig(next);
                 void setMetaValue('userConfig', next, currentUid);
@@ -1239,27 +1281,27 @@ export default function App() {
 
       {/* Backup Import Replace vs Merge Confirmation Modal */}
       {backupImportPending && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/45 p-4">
-          <div className="w-full max-w-md rounded-lg border border-[#E2E8F0] bg-white p-5">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/60 p-4 backdrop-blur-[1px]">
+          <div className="w-full max-w-md rounded-lg border border-[#E2E8F0] bg-white p-5 dark:border-[#1F2937] dark:bg-[#111827]">
             <div className="flex items-start justify-between gap-2">
-              <h3 className="font-display text-base font-bold text-[#0F172A]">
+              <h3 className="font-display text-base font-bold text-[#0F172A] dark:text-[#F1F5F9]">
                 Importar respaldo académico
               </h3>
               <button
                 type="button"
                 disabled={importingBackup}
                 onClick={() => setBackupImportPending(null)}
-                className="rounded p-1 text-[#64748B] hover:bg-[#F1F5F9]"
+                className="rounded p-1 text-[#64748B] hover:bg-[#F1F5F9] dark:text-[#94A3B8] dark:hover:bg-[#1E293B]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="mt-3 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
-              <div className="font-mono font-medium text-[#0F172A]">
+            <div className="mt-3 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs dark:border-[#334155] dark:bg-[#0F172A]">
+              <div className="font-mono font-medium text-[#0F172A] dark:text-[#F1F5F9]">
                 {backupImportPending.preview.filename}
               </div>
-              <div className="mt-1 text-[#64748B] tabular-nums">
+              <div className="mt-1 text-[#64748B] tabular-nums dark:text-[#94A3B8]">
                 Versión {backupImportPending.preview.appVersion} ·{' '}
                 {backupImportPending.preview.chatsCount} chats ·{' '}
                 {backupImportPending.preview.audiosCount} audios ·{' '}
@@ -1268,7 +1310,7 @@ export default function App() {
               </div>
             </div>
 
-            <p className="mt-3 text-xs leading-relaxed text-[#475569]">
+            <p className="mt-3 text-xs leading-relaxed text-[#475569] dark:text-[#94A3B8]">
               ¿Cómo deseas incorporar este respaldo {dbOnline ? 'en MongoDB y caché local' : 'en tu caché local'}?
             </p>
 
@@ -1287,7 +1329,7 @@ export default function App() {
                 type="button"
                 disabled={importingBackup}
                 onClick={() => void executeBackupImport('replace')}
-                className="inline-flex items-center justify-center gap-2 rounded-md border border-[#FECACA] bg-white px-4 py-2 text-xs font-medium text-[#DC2626] hover:bg-[#FEF2F2] disabled:opacity-50"
+                className="inline-flex items-center justify-center gap-2 rounded-md border border-[#FECACA] bg-white px-4 py-2 text-xs font-medium text-[#DC2626] hover:bg-[#FEF2F2] disabled:opacity-50 dark:border-[#7F1D1D] dark:bg-[#1E293B] dark:text-[#F87171] dark:hover:bg-[#450A0A]/50"
               >
                 <span>Reemplazar espacio actual</span>
               </button>
@@ -1296,7 +1338,7 @@ export default function App() {
                 type="button"
                 disabled={importingBackup}
                 onClick={() => setBackupImportPending(null)}
-                className="rounded-md border border-[#E2E8F0] px-4 py-1.5 text-xs text-[#475569] hover:bg-[#F8FAFC]"
+                className="rounded-md border border-[#E2E8F0] px-4 py-1.5 text-xs text-[#475569] hover:bg-[#F8FAFC] dark:border-[#334155] dark:text-[#CBD5E1] dark:hover:bg-[#1E293B]"
               >
                 Cancelar
               </button>
