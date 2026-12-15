@@ -1,0 +1,8 @@
+{
+  "name": "UNETI Tracker V2.0.0 — Gestor Académico e Inteligencia UNETI",
+  "description": "Plataforma académica multiusuario para seguimiento de entregas en UNETI (Moodle), análisis de chats, audios y documentos PDF con IA configurable y almacenamiento en MongoDB.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

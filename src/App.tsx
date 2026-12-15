@@ -1,0 +1,1309 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  AlertCircle,
+  BookOpen,
+  CalendarClock,
+  CheckCircle2,
+  Database,
+  FileJson,
+  FileText,
+  Files,
+  GraduationCap,
+  Loader2,
+  Menu,
+  MessageSquareText,
+  Mic,
+  Printer,
+  RefreshCw,
+  Settings,
+  User as UserIcon,
+  X,
+} from 'lucide-react';
+import { AskCorpusView } from './components/AskCorpusView';
+import { AudioTranscriberView } from './components/AudioTranscriberView';
+import { ChatAnalyzerView } from './components/ChatAnalyzerView';
+import { CoursesView } from './components/CoursesView';
+import { DeadlinesView } from './components/DeadlinesView';
+import { ExecutiveReportView } from './components/ExecutiveReportView';
+import { HomePageView } from './components/HomePageView';
+import { OnboardingGuide } from './components/OnboardingGuide';
+import { PdfDocumentsView } from './components/PdfDocumentsView';
+import { OfflineIndicator, PWAInstallBanner } from './components/PWAInstallUI';
+import { SettingsView } from './components/SettingsView';
+import { INITIAL_REPORT_STATE, REPORT_REFERENCE_DATE } from './data/academicReportData';
+import {
+  deleteRecord,
+  exportFullBackupZip,
+  initializeAndHydrateDatabase,
+  inspectBackupArchive,
+  putRecord,
+  resetDatabaseToBaseline,
+  restoreBackupArchive,
+  setMetaValue,
+  syncLocalCacheFromRemote,
+  type BackupPreviewInfo,
+} from './db/indexedDb';
+import {
+  authorizedFetch,
+  deleteRemoteAudio,
+  deleteRemotePdf,
+  deleteRemoteThread,
+  exportBackupRemote,
+  fetchWorkspace,
+  importBackupRemote,
+  pingHealth,
+  saveRemoteAudio,
+  saveRemoteChat,
+  saveRemoteCompletionMap,
+  saveRemotePdf,
+  saveRemoteThread,
+  type BackupImportMode,
+  type PublicUserConfigSummary,
+  type ServerHealthStatus,
+} from './lib/apiClient';
+import {
+  initFirebaseClient,
+  onAuthStateChange,
+  signOutUser,
+} from './lib/firebase';
+import {
+  AcademicReportState,
+  AskChatThread,
+  CompletionStatus,
+  CourseDetail,
+  CourseId,
+  DeadlineItem,
+  DiscrepancyItem,
+  MissingArtifactItem,
+  MoodleSnapshotPayload,
+  StoredChatRecord,
+  StoredPdfRecord,
+  VoiceNoteItem,
+} from './types/academic';
+
+type ActiveTab =
+  | 'deadlines'
+  | 'courses'
+  | 'ask'
+  | 'audio'
+  | 'pdfs'
+  | 'report'
+  | 'analyzer'
+  | 'settings';
+
+const NAV_ITEMS: Array<{ id: ActiveTab; label: string; Icon: typeof CalendarClock }> = [
+  { id: 'deadlines', label: 'Entregas y Fechas', Icon: CalendarClock },
+  { id: 'courses', label: 'Requisitos por Materia', Icon: BookOpen },
+  { id: 'ask', label: 'Preguntar al Corpus', Icon: MessageSquareText },
+  { id: 'audio', label: 'Transcripción de Audios', Icon: Mic },
+  { id: 'pdfs', label: 'Documentos PDF', Icon: Files },
+  { id: 'report', label: 'Reporte Ejecutivo', Icon: FileText },
+  { id: 'analyzer', label: 'Analizar Otro Chat', Icon: FileJson },
+  { id: 'settings', label: 'Configuración', Icon: Settings },
+];
+
+const VIEW_TITLE: Record<ActiveTab, string> = {
+  deadlines: 'Cronograma de Entregas y Fechas Límite',
+  courses: 'Requisitos de Proyecto y Reglas por Materia',
+  ask: 'Preguntar a la IA sobre el Corpus',
+  audio: 'Centro de Transcripción de Notas de Voz',
+  pdfs: 'Documentos PDF Oficiales y Guías',
+  report: 'Reporte Ejecutivo y Auditoría de Conflictos',
+  analyzer: 'Importación y Reemplazo de Chats JSON',
+  settings: 'Configuración, Conexiones y Respaldos',
+};
+
+export default function App() {
+  const [authLoading, setAuthLoading] = useState(true);
+  const [firebaseConfigured, setFirebaseConfigured] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [userConfig, setUserConfig] = useState<PublicUserConfigSummary | null>(null);
+  const [moodleSnapshot, setMoodleSnapshot] = useState<MoodleSnapshotPayload | null>(null);
+  const [hostGeminiFallbackEnabled, setHostGeminiFallbackEnabled] = useState(false);
+
+  const [healthStatus, setHealthStatus] = useState<ServerHealthStatus | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('deadlines');
+  const [selectedCourseId, setSelectedCourseId] = useState<CourseId>('');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [pwaBannerDismissed, setPwaBannerDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('uneti_pwa_banner_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const [hydrated, setHydrated] = useState(false);
+  const [chats, setChats] = useState<StoredChatRecord[]>([]);
+  const [audios, setAudios] = useState<VoiceNoteItem[]>([]);
+  const [pdfs, setPdfs] = useState<StoredPdfRecord[]>([]);
+  const [reportState, setReportState] = useState<AcademicReportState>(INITIAL_REPORT_STATE);
+  const [completionMap, setCompletionMap] = useState<Record<string, CompletionStatus>>({});
+  const [chatThreads, setChatThreads] = useState<AskChatThread[]>([]);
+  const [pendingRegeneration, setPendingRegeneration] = useState(false);
+
+  const [regenerating, setRegenerating] = useState(false);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [importingBackup, setImportingBackup] = useState(false);
+  const [backupImportPending, setBackupImportPending] = useState<{
+    file: File;
+    preview: BackupPreviewInfo;
+  } | null>(null);
+  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+
+  const handlePingServer = useCallback(async () => {
+    setCheckingHealth(true);
+    try {
+      const status = await pingHealth();
+      setHealthStatus(status);
+      if (typeof status.hostGeminiFallbackEnabled === 'boolean') {
+        setHostGeminiFallbackEnabled(status.hostGeminiFallbackEnabled);
+      }
+    } catch {
+      setHealthStatus({
+        ok: false,
+        version: '2.0.0',
+        dbConnected: false,
+        dbConfigured: false,
+        dbError: 'Sin respuesta del servidor.',
+        firebaseConfigured: false,
+        encryptionConfigured: false,
+        timestamp: new Date().toISOString(),
+      });
+    } finally {
+      setCheckingHealth(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unsubscribeAuth = () => {};
+
+    let shouldAutoPing = true;
+    try {
+      shouldAutoPing = localStorage.getItem('uneti_auto_connect_server') !== 'false';
+    } catch {
+      shouldAutoPing = true;
+    }
+    if (shouldAutoPing) {
+      void handlePingServer();
+    }
+
+    initFirebaseClient()
+      .then((status) => {
+        if (!active) return;
+        setFirebaseConfigured(status.configured);
+        if (!status.configured) {
+          setAuthLoading(false);
+          return;
+        }
+        unsubscribeAuth = onAuthStateChange((user) => {
+          if (!active) return;
+          setAuthUser(user);
+          setAuthLoading(false);
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setFirebaseConfigured(false);
+        setAuthLoading(false);
+      });
+
+    return () => {
+      active = false;
+      unsubscribeAuth();
+    };
+  }, [handlePingServer]);
+
+  const hydrateForUser = useCallback(async (uid: string) => {
+    setHydrated(false);
+    setBannerError(null);
+    try {
+      const localData = await initializeAndHydrateDatabase(uid);
+      setChats(localData.chats);
+      setAudios(localData.audios);
+      setPdfs(localData.pdfs);
+      setReportState(localData.reportState);
+      setCompletionMap(localData.completionMap);
+      setChatThreads(localData.chatThreads);
+      setPendingRegeneration(localData.pendingRegeneration);
+      setUserConfig(localData.userConfig || null);
+      setMoodleSnapshot(localData.moodleSnapshot || null);
+      setSelectedCourseId(localData.reportState.courses[0]?.id || '');
+
+      try {
+        const remote = await fetchWorkspace();
+        setUserConfig(remote.config);
+        setMoodleSnapshot(remote.moodle || null);
+        await setMetaValue('userConfig', remote.config, uid).catch(() => undefined);
+        await setMetaValue('moodleSnapshot', remote.moodle || null, uid).catch(() => undefined);
+        try {
+          localStorage.setItem(
+            'uneti_auto_connect_server',
+            String(remote.config.preferences.autoConnectServer !== false)
+          );
+        } catch {
+          // ignore storage quota
+        }
+        if (typeof remote.hostGeminiFallbackEnabled === 'boolean') {
+          setHostGeminiFallbackEnabled(remote.hostGeminiFallbackEnabled);
+        }
+
+        const hasRemoteRecords =
+          remote.chats.length > 0 ||
+          remote.audios.length > 0 ||
+          remote.pdfs.length > 0 ||
+          remote.threads.length > 0 ||
+          remote.reportState.courses.length > 0 ||
+          remote.reportState.deadlines.length > 0 ||
+          Object.keys(remote.completionMap || {}).length > 0;
+
+        if (hasRemoteRecords) {
+          const remoteHydrated = {
+            chats: remote.chats,
+            audios: remote.audios,
+            pdfs: remote.pdfs,
+            reportState: remote.reportState,
+            completionMap: remote.completionMap,
+            chatThreads: remote.threads,
+            pendingRegeneration: remote.pendingRegeneration,
+            moodleSnapshot: remote.moodle || null,
+            userConfig: remote.config,
+          };
+          await syncLocalCacheFromRemote(remoteHydrated, uid);
+          setChats(remote.chats);
+          setAudios(remote.audios);
+          setPdfs(remote.pdfs);
+          setReportState(remote.reportState);
+          setCompletionMap(remote.completionMap);
+          setChatThreads(remote.threads);
+          setPendingRegeneration(remote.pendingRegeneration);
+          setSelectedCourseId(remote.reportState.courses[0]?.id || '');
+        }
+      } catch {
+        // Keep hydrated local userConfig & moodleSnapshot when offline or server is unreachable
+      }
+    } catch (err) {
+      setBannerError(
+        err instanceof Error
+          ? `Error al inicializar la caché local: ${err.message}`
+          : 'Error al inicializar el espacio local.'
+      );
+    } finally {
+      setHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!authUser) {
+      setHydrated(false);
+      setUserConfig(null);
+      setMoodleSnapshot(null);
+      return;
+    }
+    void hydrateForUser(authUser.uid);
+  }, [authUser, hydrateForUser]);
+
+  const showNotice = (msg: string) => {
+    setBannerError(null);
+    setBannerNotice(msg);
+  };
+
+  const currentUid = authUser?.uid;
+  const dbOnline = Boolean(healthStatus?.dbConnected);
+
+  const handleToggleCompletion = (id: string) => {
+    setCompletionMap((prev) => {
+      const current = prev[id] || 'pending';
+      const nextStatus: CompletionStatus =
+        current === 'pending'
+          ? 'submitted'
+          : current === 'submitted'
+            ? 'clarification'
+            : 'pending';
+      const updated = { ...prev, [id]: nextStatus };
+      setMetaValue('completionMap', updated, currentUid).catch(() => {
+        setBannerError('No se pudo guardar el estado de la entrega en caché local.');
+      });
+      if (dbOnline) {
+        saveRemoteCompletionMap(updated).catch(() => {
+          setBannerError('No se pudo sincronizar el estado de la entrega en MongoDB.');
+        });
+      }
+      return updated;
+    });
+  };
+
+  const markPendingRegeneration = async () => {
+    setPendingRegeneration(true);
+    await setMetaValue('pendingRegeneration', true, currentUid);
+  };
+
+  const handleSaveAudioRecord = async (record: VoiceNoteItem) => {
+    let finalRecord = record;
+    if (dbOnline) {
+      try {
+        const remoteSaved = await saveRemoteAudio(record);
+        finalRecord = {
+          ...remoteSaved,
+          audioDataUrl: record.audioDataUrl || remoteSaved.audioDataUrl,
+        };
+      } catch (err) {
+        setBannerError(
+          err instanceof Error ? err.message : 'No se pudo guardar el audio en MongoDB.'
+        );
+      }
+    }
+
+    await putRecord('audios', finalRecord, currentUid);
+    setAudios((prev) => {
+      const exists = prev.some((item) => item.id === finalRecord.id);
+      return exists
+        ? prev.map((item) => (item.id === finalRecord.id ? finalRecord : item))
+        : [finalRecord, ...prev];
+    });
+    await markPendingRegeneration();
+  };
+
+  const handleDeleteAudioRecord = async (id: string) => {
+    await deleteRecord('audios', id, currentUid);
+    setAudios((prev) => prev.filter((item) => item.id !== id));
+    if (dbOnline) {
+      await deleteRemoteAudio(id).catch((err) => {
+        setBannerError(
+          err instanceof Error ? err.message : 'No se pudo eliminar el audio en MongoDB.'
+        );
+      });
+    }
+    await markPendingRegeneration();
+  };
+
+  const handleAddPdf = async (pdf: StoredPdfRecord) => {
+    let finalPdf = pdf;
+    // If /api/analyze-pdf did not already persist to GridFS + MongoDB, persist now
+    if (dbOnline && !pdf.gridFsFileId) {
+      try {
+        const remoteSaved = await saveRemotePdf(pdf);
+        finalPdf = {
+          ...remoteSaved,
+          pdfDataUrl: pdf.pdfDataUrl || remoteSaved.pdfDataUrl,
+        };
+      } catch (err) {
+        setBannerError(
+          err instanceof Error ? err.message : 'No se pudo guardar el PDF en MongoDB.'
+        );
+      }
+    }
+
+    await putRecord('pdfs', finalPdf, currentUid);
+    setPdfs((prev) => {
+      const exists = prev.some((item) => item.id === finalPdf.id);
+      return exists
+        ? prev.map((item) => (item.id === finalPdf.id ? finalPdf : item))
+        : [finalPdf, ...prev];
+    });
+    await markPendingRegeneration();
+    showNotice(`PDF "${finalPdf.title}" guardado. Regenera el reporte para integrarlo.`);
+  };
+
+  const handleDeletePdf = async (id: string) => {
+    await deleteRecord('pdfs', id, currentUid);
+    setPdfs((prev) => prev.filter((item) => item.id !== id));
+    if (dbOnline) {
+      await deleteRemotePdf(id).catch((err) => {
+        setBannerError(
+          err instanceof Error ? err.message : 'No se pudo eliminar el PDF en MongoDB.'
+        );
+      });
+    }
+    await markPendingRegeneration();
+  };
+
+  const handleReplaceOrAddChat = async (targetChatId: string, newRecord: StoredChatRecord) => {
+    let finalRecord = newRecord;
+    if (dbOnline) {
+      try {
+        finalRecord = await saveRemoteChat(newRecord);
+      } catch (err) {
+        setBannerError(
+          err instanceof Error ? err.message : 'No se pudo guardar el chat en MongoDB.'
+        );
+      }
+    }
+
+    await putRecord('chats', finalRecord, currentUid);
+    setChats((prev) => {
+      if (targetChatId === 'add-new') {
+        return [...prev, finalRecord];
+      }
+      const found = prev.some((c) => c.id === targetChatId);
+      if (found) {
+        return prev.map((c) => (c.id === targetChatId ? finalRecord : c));
+      }
+      return [...prev, finalRecord];
+    });
+    await markPendingRegeneration();
+    showNotice(`Chat "${finalRecord.courseName}" (${finalRecord.messageCount} msgs) guardado.`);
+  };
+
+  const handleSaveThread = async (thread: AskChatThread) => {
+    await putRecord('threads', thread, currentUid);
+    setChatThreads((prev) => {
+      const filtered = prev.filter((t) => t.id !== thread.id);
+      return [thread, ...filtered].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    });
+    if (dbOnline) {
+      await saveRemoteThread(thread).catch((err) => {
+        setBannerError(
+          err instanceof Error ? err.message : 'No se pudo guardar el hilo en MongoDB.'
+        );
+      });
+    }
+  };
+
+  const handleDeleteThread = async (id: string) => {
+    await deleteRecord('threads', id, currentUid);
+    setChatThreads((prev) => prev.filter((t) => t.id !== id));
+    if (dbOnline) {
+      await deleteRemoteThread(id).catch((err) => {
+        setBannerError(
+          err instanceof Error ? err.message : 'No se pudo eliminar el hilo en MongoDB.'
+        );
+      });
+    }
+  };
+
+  const handleDismissPwaBanner = () => {
+    setPwaBannerDismissed(true);
+    try {
+      localStorage.setItem('uneti_pwa_banner_dismissed', '1');
+    } catch {
+      // ignore storage quota
+    }
+  };
+
+  const handleRegenerateReport = async () => {
+    setRegenerating(true);
+    setBannerError(null);
+    setBannerNotice(null);
+
+    try {
+      const res = await authorizedFetch('/api/regenerate-report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chats: chats.map((c) => ({
+            courseId: c.courseId,
+            courseCode: c.courseCode,
+            courseName: c.courseName,
+            telegramTitle: c.telegramTitle,
+            filename: c.filename,
+            messageCount: c.messageCount,
+            dateRange: c.dateRange,
+            formattedCorpus: c.formattedCorpus,
+          })),
+          audios: audios.map((a) => ({
+            id: a.id,
+            courseId: a.courseId,
+            courseName: a.courseName,
+            speaker: a.speaker,
+            recordedAt: a.recordedAt,
+            durationSec: a.durationSec,
+            filename: a.filename,
+            telegramMsgId: a.telegramMsgId,
+            verifiedSummary: a.verifiedSummary,
+            extractedPoints: a.extractedPoints,
+            transcript: a.transcript,
+            isCustom: a.isCustom,
+          })),
+          pdfs: pdfs.map((p) => ({
+            id: p.id,
+            courseId: p.courseId,
+            courseName: p.courseName,
+            filename: p.filename,
+            title: p.title,
+            summary: p.summary,
+            extractedText: p.extractedText,
+            keyDeadlines: p.keyDeadlines,
+            keyRequirements: p.keyRequirements,
+            discrepancies: p.discrepancies,
+          })),
+          currentCourses: reportState.courses,
+          referenceDate: REPORT_REFERENCE_DATE,
+        }),
+      });
+
+      const data = (await res.json()) as {
+        regenerated?: {
+          executiveSummary: string;
+          deadlines: DeadlineItem[];
+          courses: CourseDetail[];
+          discrepancies: DiscrepancyItem[];
+          missingArtifacts: MissingArtifactItem[];
+        };
+        generatedAt?: string;
+        error?: string;
+      };
+
+      if (!res.ok || !data.regenerated) {
+        throw new Error(data.error || 'No se pudo regenerar el reporte.');
+      }
+
+      const nextMissing = Array.isArray(data.regenerated.missingArtifacts)
+        ? data.regenerated.missingArtifacts
+        : reportState.missingArtifacts;
+
+      const totalMessages = chats.reduce((acc, c) => acc + (c.messageCount || 0), 0);
+      const totalVoiceRefs = chats.reduce((acc, c) => acc + (c.voiceRefsCount || 0), 0);
+      const seededAudioCount = audios.filter((a) => !a.isCustom).length;
+
+      const nextState: AcademicReportState = {
+        version: reportState.version + 1,
+        generatedAt: data.generatedAt || new Date().toISOString(),
+        generatedBy: 'gemini-regenerated',
+        executiveSummary: data.regenerated.executiveSummary || reportState.executiveSummary,
+        auditStats: {
+          totalChatsAnalyzed: chats.length,
+          totalMessagesProcessed: totalMessages,
+          totalVoiceFilesAvailable: audios.length,
+          totalPdfDocuments: pdfs.length,
+          unexportedVoiceNotesCount: Math.max(0, totalVoiceRefs - seededAudioCount),
+          unexportedPdfCount: nextMissing.filter((item) => item.artifactType === 'PDF').length,
+          dateWindow: REPORT_REFERENCE_DATE,
+        },
+        deadlines:
+          Array.isArray(data.regenerated.deadlines) && data.regenerated.deadlines.length > 0
+            ? data.regenerated.deadlines
+            : reportState.deadlines,
+        courses:
+          Array.isArray(data.regenerated.courses) && data.regenerated.courses.length > 0
+            ? data.regenerated.courses
+            : reportState.courses,
+        discrepancies: Array.isArray(data.regenerated.discrepancies)
+          ? data.regenerated.discrepancies
+          : reportState.discrepancies,
+        missingArtifacts: nextMissing,
+      };
+
+      await setMetaValue('reportState', nextState, currentUid);
+      await setMetaValue('pendingRegeneration', false, currentUid);
+
+      setReportState(nextState);
+      setPendingRegeneration(false);
+      showNotice(
+        `Reporte regenerado (v${nextState.version}) integrando ${chats.length} chats, ${audios.length} audios y ${pdfs.length} PDFs.`
+      );
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : 'Error inesperado al regenerar el reporte.'
+      );
+    } finally {
+      setRegenerating(false);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    if (exportingBackup) return;
+    setExportingBackup(true);
+    setBannerError(null);
+    try {
+      if (dbOnline) {
+        const { blob, filename } = await exportBackupRemote();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showNotice(`Respaldo V2 exportado desde MongoDB (${filename}).`);
+        return;
+      }
+
+      const { blob, filename, payload, mediaFilesCount } = await exportFullBackupZip(currentUid);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showNotice(
+        `Respaldo ZIP local exportado (${payload.chats.length} chats, ${payload.audios.length} audios, ${payload.pdfs.length} PDFs, ${mediaFilesCount} archivos multimedia).`
+      );
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Error al exportar respaldo.');
+    } finally {
+      setExportingBackup(false);
+    }
+  };
+
+  const handleSelectBackupFile = async (file: File) => {
+    try {
+      const preview = await inspectBackupArchive(file);
+      setBackupImportPending({ file, preview });
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : 'No se pudo leer el archivo de respaldo.'
+      );
+    }
+  };
+
+  const executeBackupImport = async (mode: BackupImportMode) => {
+    if (!backupImportPending || importingBackup) return;
+    const { file } = backupImportPending;
+    setImportingBackup(true);
+    setBannerError(null);
+
+    try {
+      if (dbOnline) {
+        const { workspace, stats } = await importBackupRemote(file, mode);
+        const remoteHydrated = {
+          chats: workspace.chats,
+          audios: workspace.audios,
+          pdfs: workspace.pdfs,
+          reportState: workspace.reportState,
+          completionMap: workspace.completionMap,
+          chatThreads: workspace.threads,
+          pendingRegeneration: workspace.pendingRegeneration,
+          moodleSnapshot: workspace.moodle || null,
+          userConfig: workspace.config,
+        };
+        await syncLocalCacheFromRemote(remoteHydrated, currentUid);
+        setUserConfig(workspace.config);
+        setChats(workspace.chats);
+        setAudios(workspace.audios);
+        setPdfs(workspace.pdfs);
+        setReportState(workspace.reportState);
+        setCompletionMap(workspace.completionMap);
+        setChatThreads(workspace.threads);
+        setPendingRegeneration(workspace.pendingRegeneration);
+        setMoodleSnapshot(workspace.moodle || null);
+        setSelectedCourseId(workspace.reportState.courses[0]?.id || '');
+        setBackupImportPending(null);
+        showNotice(
+          `Respaldo "${file.name}" importado en MongoDB (${mode === 'merge' ? 'combinado' : 'reemplazado'}: ${stats.chatsCount} chats, ${stats.audiosCount} audios, ${stats.pdfsCount} PDFs, ${stats.mediaUploadedCount} binarios en GridFS).`
+        );
+      } else {
+        const restored = await restoreBackupArchive(file, currentUid, mode);
+        setChats(restored.chats);
+        setAudios(restored.audios);
+        setPdfs(restored.pdfs);
+        setReportState(restored.reportState);
+        setCompletionMap(restored.completionMap);
+        setChatThreads(restored.chatThreads);
+        setPendingRegeneration(restored.pendingRegeneration);
+        setSelectedCourseId(restored.reportState.courses[0]?.id || '');
+        setBackupImportPending(null);
+        showNotice(
+          `Respaldo "${file.name}" restaurado localmente (${mode === 'merge' ? 'combinado' : 'reemplazado'}).`
+        );
+      }
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : 'No se pudo importar el archivo de respaldo.'
+      );
+    } finally {
+      setImportingBackup(false);
+    }
+  };
+
+  const handleResetBaseline = async () => {
+    try {
+      const baseline = await resetDatabaseToBaseline(currentUid);
+      setChats(baseline.chats);
+      setAudios(baseline.audios);
+      setPdfs(baseline.pdfs);
+      setReportState(baseline.reportState);
+      setCompletionMap(baseline.completionMap);
+      setChatThreads(baseline.chatThreads);
+      setPendingRegeneration(baseline.pendingRegeneration);
+      setMoodleSnapshot(null);
+      setSelectedCourseId('');
+      showNotice('Espacio local reiniciado en blanco.');
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Error al reiniciar el espacio.');
+    }
+  };
+
+  const handleJumpToCourse = (courseId: CourseId) => {
+    setSelectedCourseId(courseId);
+    setActiveTab('courses');
+    setMobileMenuOpen(false);
+  };
+
+  if (authLoading) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#F8FAFC] text-[#0F172A]">
+        <Loader2 className="h-6 w-6 animate-spin text-[#2563EB]" />
+        <p className="text-sm font-medium text-[#475569]">Verificando sesión...</p>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <>
+        <OfflineIndicator />
+        <HomePageView
+          firebaseConfigured={firebaseConfigured}
+          healthStatus={healthStatus}
+          checkingHealth={checkingHealth}
+          onPingServer={handlePingServer}
+        />
+      </>
+    );
+  }
+
+  if (!hydrated) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#F8FAFC] text-[#0F172A]">
+        <Loader2 className="h-6 w-6 animate-spin text-[#2563EB]" />
+        <p className="text-sm font-medium text-[#475569]">
+          Cargando tu espacio académico...
+        </p>
+      </div>
+    );
+  }
+
+  const serverOnline = Boolean(healthStatus?.ok);
+  const userLabel =
+    userConfig?.preferences.displayName || authUser.displayName || authUser.email || 'Mi cuenta';
+  const isBlankWorkspace =
+    chats.length === 0 &&
+    audios.length === 0 &&
+    pdfs.length === 0 &&
+    reportState.deadlines.length === 0 &&
+    reportState.courses.length === 0;
+  const hasAiKeyConfigured = Boolean(
+    userConfig?.hasGeminiKey || userConfig?.hasOpenAiKey || hostGeminiFallbackEnabled
+  );
+  const hasAnySources =
+    chats.length > 0 ||
+    audios.length > 0 ||
+    pdfs.length > 0 ||
+    Boolean(moodleSnapshot?.courses.length);
+  const hasReport =
+    reportState.version > 1 ||
+    reportState.deadlines.length > 0 ||
+    reportState.courses.length > 0;
+
+  const renderSidebarContent = () => (
+    <div className="flex h-full flex-col justify-between overflow-y-auto">
+      <div>
+        <div className="flex items-center gap-2.5 border-b border-[#E2E8F0] px-4 py-4">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[#2563EB] text-white">
+            <GraduationCap className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="truncate font-display text-sm font-bold text-[#0F172A]">
+              UNETI Tracker V2
+            </div>
+            <div className="truncate text-[11px] text-[#64748B]">
+              {reportState.courses.length} materias registradas
+            </div>
+          </div>
+        </div>
+
+        <nav className="space-y-1 p-3" aria-label="Navegación principal">
+          {NAV_ITEMS.map(({ id, label, Icon }) => {
+            const active = activeTab === id;
+            const countBadge =
+              id === 'pdfs'
+                ? pdfs.length
+                : id === 'audio'
+                  ? audios.length
+                  : id === 'ask'
+                    ? chatThreads.length
+                    : null;
+
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(id);
+                  setMobileMenuOpen(false);
+                }}
+                className={`flex w-full items-center justify-between gap-2 whitespace-nowrap rounded-md px-3 py-2 text-left text-xs font-medium transition-colors ${
+                  active
+                    ? 'bg-[#EFF6FF] text-[#1D4ED8]'
+                    : 'text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${active ? 'text-[#2563EB]' : 'text-[#64748B]'}`}
+                  />
+                  <span className="truncate">{label}</span>
+                </span>
+                {countBadge !== null && countBadge > 0 && (
+                  <span className="shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums">
+                    {countBadge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="border-t border-[#E2E8F0] px-4 py-3.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+            Acceso Rápido Materias
+          </div>
+          {reportState.courses.length === 0 ? (
+            <p className="mt-2 text-[11px] leading-relaxed text-[#94A3B8]">
+              Sin materias todavía. Importa chats, PDFs o sincroniza UNETI Moodle.
+            </p>
+          ) : (
+            <div className="mt-2 space-y-1">
+              {reportState.courses.map((c) => {
+                const isCurrent = activeTab === 'courses' && selectedCourseId === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => handleJumpToCourse(c.id)}
+                    className={`flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                      isCurrent
+                        ? 'bg-[#F1F5F9] font-semibold text-[#0F172A]'
+                        : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <span className="truncate">{c.name}</span>
+                    <span className="ml-2 shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums">
+                      {c.messageCount}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="space-y-1.5 border-t border-[#E2E8F0] px-4 py-3.5 text-[11px] text-[#64748B]">
+        <div className="flex items-center justify-between">
+          <span className="flex items-center gap-1.5 font-semibold text-[#0F172A]">
+            <Database className="h-3.5 w-3.5 text-[#2563EB]" />
+            <span>{dbOnline ? 'MongoDB + Caché' : 'Caché Local (PWA)'}</span>
+          </span>
+          <span className="font-mono text-[11px] text-[#475569] tabular-nums">
+            v{reportState.version}
+          </span>
+        </div>
+
+        <div className="text-[11px] text-[#64748B] tabular-nums">
+          {chats.length} chats · {audios.length} audios · {pdfs.length} PDFs
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A]">
+      <OfflineIndicator />
+      <aside className="no-print fixed inset-y-0 left-0 z-30 hidden w-[256px] border-r border-[#E2E8F0] bg-white lg:block">
+        {renderSidebarContent()}
+      </aside>
+
+      {mobileMenuOpen && (
+        <div className="no-print fixed inset-0 z-40 flex lg:hidden">
+          <div
+            className="fixed inset-0 bg-[#0F172A]/40"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative z-50 w-[268px] border-r border-[#E2E8F0] bg-white">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              aria-label="Cerrar menú"
+              className="absolute right-3 top-3 rounded p-1 text-[#64748B] hover:bg-[#F1F5F9]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            {renderSidebarContent()}
+          </aside>
+        </div>
+      )}
+
+      <div className="lg:pl-[256px]">
+        <header className="no-print sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-[#E2E8F0] bg-white/95 px-4 backdrop-blur-sm md:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Abrir navegación"
+              className="rounded-md p-1.5 text-[#475569] hover:bg-[#F1F5F9] lg:hidden"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs text-[#64748B]">
+                <span>UNETI V2.0.0</span>
+                <span>/</span>
+                <span className="truncate font-medium text-[#0F172A]">
+                  {VIEW_TITLE[activeTab]}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {/* Server + MongoDB Connection Indicator */}
+            <button
+              type="button"
+              onClick={() => void handlePingServer()}
+              disabled={checkingHealth}
+              title="Haz clic para verificar o despertar la conexión con el servidor y MongoDB"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] transition-colors hover:bg-[#F8FAFC] disabled:opacity-60"
+            >
+              {checkingHealth ? (
+                <Loader2 className="h-3 w-3 animate-spin text-[#2563EB]" />
+              ) : (
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    !serverOnline
+                      ? 'bg-[#DC2626]'
+                      : dbOnline
+                        ? 'bg-[#16A34A]'
+                        : 'bg-[#D97706]'
+                  }`}
+                />
+              )}
+              <span className="hidden sm:inline">
+                {!serverOnline
+                  ? 'Desconectado'
+                  : dbOnline
+                    ? 'Conectado'
+                    : 'Sin MongoDB'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRegenerateReport}
+              disabled={regenerating}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-60 ${
+                pendingRegeneration
+                  ? 'bg-[#D97706] text-white hover:bg-[#B45309]'
+                  : 'border border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F8FAFC]'
+              }`}
+            >
+              {regenerating ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Regenerando...</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span className="hidden md:inline">
+                    {pendingRegeneration ? 'Regenerar (Cambios)' : 'Regenerar Reporte'}
+                  </span>
+                </>
+              )}
+            </button>
+
+            {activeTab !== 'report' ? (
+              <button
+                type="button"
+                onClick={() => setActiveTab('report')}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8]"
+              >
+                <FileText className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Ver Reporte</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8]"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Imprimir / PDF</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              title="Ir a Configuración y Cuenta"
+              className="inline-flex max-w-[160px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+            >
+              <UserIcon className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" />
+              <span className="truncate">{userLabel}</span>
+            </button>
+          </div>
+        </header>
+
+        {(bannerError || bannerNotice) && (
+          <div className="no-print mx-auto max-w-[1280px] px-4 pt-4 md:px-6">
+            {bannerError && (
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-xs text-[#991B1B]">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{bannerError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBannerError(null)}
+                  className="shrink-0 text-[#991B1B] hover:opacity-75"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            {bannerNotice && !bannerError && (
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] px-4 py-2.5 text-xs text-[#166534]">
+                <div className="flex items-start gap-2">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{bannerNotice}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBannerNotice(null)}
+                  className="shrink-0 text-[#166534] hover:opacity-75"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <main className="mx-auto max-w-[1280px] space-y-5 p-4 md:p-6">
+          <div className="no-print">
+            <PWAInstallBanner
+              dismissed={pwaBannerDismissed}
+              onDismiss={handleDismissPwaBanner}
+            />
+          </div>
+
+          {activeTab === 'deadlines' && (
+            <div className="space-y-6">
+              {isBlankWorkspace && (
+                <OnboardingGuide
+                  hasAiKeyConfigured={hasAiKeyConfigured}
+                  hasAnySources={hasAnySources}
+                  hasReport={hasReport}
+                  regenerating={regenerating}
+                  onOpenSettings={() => setActiveTab('settings')}
+                  onGoToChats={() => setActiveTab('analyzer')}
+                  onGoToPdfs={() => setActiveTab('pdfs')}
+                  onRegenerateReport={handleRegenerateReport}
+                />
+              )}
+              <DeadlinesView
+                reportState={reportState}
+                completionMap={completionMap}
+                pendingRegeneration={pendingRegeneration}
+                regenerating={regenerating}
+                compactMode={Boolean(userConfig?.preferences.compactMode)}
+                onToggleCompletion={handleToggleCompletion}
+                onSelectCourse={handleJumpToCourse}
+                onRegenerateReport={handleRegenerateReport}
+              />
+            </div>
+          )}
+
+          {activeTab === 'courses' && (
+            <CoursesView
+              courses={reportState.courses}
+              selectedCourseId={selectedCourseId}
+              onSelectCourse={setSelectedCourseId}
+            />
+          )}
+
+          {activeTab === 'ask' && (
+            <AskCorpusView
+              chats={chats}
+              audios={audios}
+              pdfs={pdfs}
+              courses={reportState.courses}
+              threads={chatThreads}
+              moodle={moodleSnapshot}
+              aiProvider={userConfig?.aiProvider}
+              onSaveThread={handleSaveThread}
+              onDeleteThread={handleDeleteThread}
+            />
+          )}
+
+          {activeTab === 'audio' && (
+            <AudioTranscriberView
+              audios={audios}
+              courses={reportState.courses}
+              sttProvider={userConfig?.sttProvider}
+              pendingRegeneration={pendingRegeneration}
+              regenerating={regenerating}
+              onSaveAudioRecord={handleSaveAudioRecord}
+              onDeleteAudioRecord={handleDeleteAudioRecord}
+              onRegenerateReport={handleRegenerateReport}
+            />
+          )}
+
+          {activeTab === 'pdfs' && (
+            <PdfDocumentsView
+              pdfs={pdfs}
+              courses={reportState.courses}
+              aiProvider={userConfig?.aiProvider}
+              dbConnected={dbOnline}
+              pendingRegeneration={pendingRegeneration}
+              regenerating={regenerating}
+              onAddPdf={handleAddPdf}
+              onDeletePdf={handleDeletePdf}
+              onRegenerateReport={handleRegenerateReport}
+            />
+          )}
+
+          {activeTab === 'report' && (
+            <ExecutiveReportView
+              reportState={reportState}
+              audios={audios}
+              pdfs={pdfs}
+              completionMap={completionMap}
+              pendingRegeneration={pendingRegeneration}
+              regenerating={regenerating}
+              compactMode={Boolean(userConfig?.preferences.compactMode)}
+              onRegenerateReport={handleRegenerateReport}
+            />
+          )}
+
+          {activeTab === 'analyzer' && (
+            <ChatAnalyzerView
+              storedChats={chats}
+              pendingRegeneration={pendingRegeneration}
+              regenerating={regenerating}
+              onReplaceOrAddChat={handleReplaceOrAddChat}
+              onRegenerateReport={handleRegenerateReport}
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <SettingsView
+              userEmail={authUser.email || ''}
+              userUid={authUser.uid}
+              dbConnected={dbOnline}
+              hostGeminiFallbackEnabled={hostGeminiFallbackEnabled}
+              healthStatus={healthStatus}
+              checkingHealth={checkingHealth}
+              config={userConfig}
+              moodle={moodleSnapshot}
+              counts={{
+                chats: chats.length,
+                audios: audios.length,
+                pdfs: pdfs.length,
+                threads: chatThreads.length,
+                courses: reportState.courses.length,
+              }}
+              exportingBackup={exportingBackup}
+              onPingServer={handlePingServer}
+              onConfigUpdated={(next) => {
+                setUserConfig(next);
+                void setMetaValue('userConfig', next, currentUid);
+                try {
+                  localStorage.setItem(
+                    'uneti_auto_connect_server',
+                    String(next.preferences.autoConnectServer !== false)
+                  );
+                } catch {
+                  // ignore storage quota
+                }
+              }}
+              onMoodleUpdated={(next) => {
+                setMoodleSnapshot(next);
+                void setMetaValue('moodleSnapshot', next, currentUid);
+                if (next.connected) {
+                  void markPendingRegeneration();
+                }
+              }}
+              onExportBackup={handleExportBackup}
+              onSelectBackupFile={handleSelectBackupFile}
+              onResetLocalWorkspace={handleResetBaseline}
+              onAccountDataWiped={handleResetBaseline}
+              onSignOut={async () => {
+                await signOutUser();
+              }}
+              onNavigateTab={(tab) => setActiveTab(tab)}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Backup Import Replace vs Merge Confirmation Modal */}
+      {backupImportPending && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/45 p-4">
+          <div className="w-full max-w-md rounded-lg border border-[#E2E8F0] bg-white p-5">
+            <div className="flex items-start justify-between gap-2">
+              <h3 className="font-display text-base font-bold text-[#0F172A]">
+                Importar respaldo académico
+              </h3>
+              <button
+                type="button"
+                disabled={importingBackup}
+                onClick={() => setBackupImportPending(null)}
+                className="rounded p-1 text-[#64748B] hover:bg-[#F1F5F9]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
+              <div className="font-mono font-medium text-[#0F172A]">
+                {backupImportPending.preview.filename}
+              </div>
+              <div className="mt-1 text-[#64748B] tabular-nums">
+                Versión {backupImportPending.preview.appVersion} ·{' '}
+                {backupImportPending.preview.chatsCount} chats ·{' '}
+                {backupImportPending.preview.audiosCount} audios ·{' '}
+                {backupImportPending.preview.pdfsCount} PDFs ·{' '}
+                {backupImportPending.preview.threadsCount} hilos
+              </div>
+            </div>
+
+            <p className="mt-3 text-xs leading-relaxed text-[#475569]">
+              ¿Cómo deseas incorporar este respaldo {dbOnline ? 'en MongoDB y caché local' : 'en tu caché local'}?
+            </p>
+
+            <div className="mt-4 flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={importingBackup}
+                onClick={() => void executeBackupImport('merge')}
+                className="inline-flex items-center justify-center gap-2 rounded-md bg-[#2563EB] px-4 py-2 text-xs font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+              >
+                {importingBackup && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Combinar con datos existentes</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={importingBackup}
+                onClick={() => void executeBackupImport('replace')}
+                className="inline-flex items-center justify-center gap-2 rounded-md border border-[#FECACA] bg-white px-4 py-2 text-xs font-medium text-[#DC2626] hover:bg-[#FEF2F2] disabled:opacity-50"
+              >
+                <span>Reemplazar espacio actual</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={importingBackup}
+                onClick={() => setBackupImportPending(null)}
+                className="rounded-md border border-[#E2E8F0] px-4 py-1.5 text-xs text-[#475569] hover:bg-[#F8FAFC]"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
