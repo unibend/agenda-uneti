@@ -17,6 +17,10 @@ import type {
 } from './src/types/academic.ts';
 import { createEmptyReportState } from './src/data/academicReportData.ts';
 import {
+  formatCanonicalMessages,
+  normalizeTelegramExport,
+} from './src/lib/telegramNormalizer.ts';
+import {
   AiConfigurationError,
   SsrfBlockedError,
   generateStructuredJson,
@@ -874,33 +878,22 @@ async function startServer() {
 
   app.post('/api/analyze-export', requireFirebaseAuth, async (req, res) => {
     try {
-      const { chatJson } = req.body as {
-        chatJson?: { name?: string; messages?: Array<Record<string, unknown>> };
+      const { chatJson, filename, relativePath } = req.body as {
+        chatJson?: unknown;
+        filename?: string;
+        relativePath?: string;
       };
-      if (!chatJson || !Array.isArray(chatJson.messages)) {
+      const normalized = normalizeTelegramExport(chatJson, { filename, relativePath });
+      if (!normalized.ok) {
         return res.status(400).json({
-          error: 'Exportación JSON de Telegram inválida. Se esperaba un arreglo de mensajes.',
+          error: `Exportación JSON de Telegram inválida: ${normalized.reason}`,
         });
       }
 
-      const formattedMessages = chatJson.messages
-        .slice(-260)
-        .map((m) => {
-          const rawText = m.text;
-          const textStr = Array.isArray(rawText)
-            ? rawText
-                .map((part) =>
-                  typeof part === 'string'
-                    ? part
-                    : String((part as { text?: string })?.text || '')
-                )
-                .join('')
-            : String(rawText || '');
-          const fileStr = m.file ? ` [Archivo: ${String(m.file)}]` : '';
-          return `#${String(m.id ?? '')} [${String(m.date ?? '')}] ${String(m.from || m.actor || 'Sistema')}: ${textStr}${fileStr}`;
-        })
-        .filter((line) => line.trim().length > 25)
-        .join('\n');
+      const canonicalChat = normalized.chat;
+      const formattedMessages = formatCanonicalMessages(canonicalChat.messages, {
+        maxMessages: 260,
+      });
 
       const exportSchema: Schema = {
         type: Type.OBJECT,
@@ -940,7 +933,7 @@ async function startServer() {
 
       const aiResponse = await generateStructuredJson({
         uid: req.authUser!.uid,
-        prompt: `Analiza la siguiente exportación de chat de Telegram de una materia universitaria (${chatJson.name || 'Curso'}) y extrae todas las fechas límite, entregas, requisitos de proyecto, reglas de equipos, canales de entrega y conflictos o dudas abiertas. Responde en español con máxima precisión basada únicamente en los mensajes.\n\nMENSAJES:\n${formattedMessages.slice(0, 65000)}`,
+        prompt: `Analiza la siguiente exportación de chat de Telegram de una materia universitaria (${canonicalChat.name || 'Curso'}) y extrae todas las fechas límite, entregas, requisitos de proyecto, reglas de equipos, canales de entrega y conflictos o dudas abiertas. Incluye la información proveniente de temas (foros), encuestas, archivos adjuntos y eventos de servicio relevantes. Responde en español con máxima precisión basada únicamente en los mensajes.\n\nMENSAJES:\n${formattedMessages.slice(0, 65000)}`,
         geminiSchema: exportSchema,
         jsonShapeHint:
           '{"courseName": string, "professor": string, "schedule": string, "summary": string, "deadlines": [{"title": string, "dueDate": string, "status": string, "submissionChannel": string, "requirements": string, "sourceMessageIds": string}], "projectRequirements": string[], "conflictsOrOpenQuestions": string[]}',
@@ -948,7 +941,9 @@ async function startServer() {
 
       return res.json({
         analysis: aiResponse.data,
-        messageCount: chatJson.messages.length,
+        messageCount: canonicalChat.messages.length,
+        normalizedChatName: canonicalChat.name,
+        sourceFormat: canonicalChat.sourceFormat,
         model: aiResponse.model,
         provider: aiResponse.provider,
       });
