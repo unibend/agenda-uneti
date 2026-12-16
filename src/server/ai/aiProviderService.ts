@@ -200,19 +200,25 @@ export async function generateStructuredJson<T>(params: {
   systemInstruction?: string;
   geminiSchema: Schema;
   pdfInlineBase64?: string;
+  inlineMedia?: { mimeType: string; data: string };
   jsonShapeHint?: string;
 }): Promise<{ data: T; model: string; provider: AiProviderKind }> {
   const runtime = await resolveUserAiRuntime(params.uid);
+  const inlineMedia =
+    params.inlineMedia ||
+    (params.pdfInlineBase64
+      ? { mimeType: 'application/pdf', data: params.pdfInlineBase64 }
+      : undefined);
 
   if (runtime.provider === 'gemini') {
     const ai = createGeminiClient(runtime.geminiKey);
-    const contents = params.pdfInlineBase64
+    const contents = inlineMedia
       ? {
           parts: [
             {
               inlineData: {
-                mimeType: 'application/pdf',
-                data: params.pdfInlineBase64,
+                mimeType: inlineMedia.mimeType,
+                data: inlineMedia.data,
               },
             },
             { text: params.prompt },
@@ -239,7 +245,13 @@ export async function generateStructuredJson<T>(params: {
   }
 
   // OpenAI-compatible path
-  const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
+  type OpenAiUserContent =
+    | string
+    | Array<
+        | { type: 'text'; text: string }
+        | { type: 'image_url'; image_url: { url: string } }
+      >;
+  const messages: Array<{ role: 'system' | 'user'; content: OpenAiUserContent }> = [];
   const jsonDiscipline = [
     params.systemInstruction || '',
     'Devuelve ÚNICAMENTE un objeto JSON válido, sin texto adicional ni explicaciones fuera del JSON.',
@@ -249,7 +261,20 @@ export async function generateStructuredJson<T>(params: {
     .join('\n\n');
 
   messages.push({ role: 'system', content: jsonDiscipline });
-  messages.push({ role: 'user', content: params.prompt });
+  if (inlineMedia && inlineMedia.mimeType.startsWith('image/')) {
+    messages.push({
+      role: 'user',
+      content: [
+        { type: 'text', text: params.prompt },
+        {
+          type: 'image_url',
+          image_url: { url: `data:${inlineMedia.mimeType};base64,${inlineMedia.data}` },
+        },
+      ],
+    });
+  } else {
+    messages.push({ role: 'user', content: params.prompt });
+  }
 
   const endpoint = `${runtime.openAiBaseUrl}/chat/completions`;
   const callOpenAi = async (withResponseFormat: boolean) => {

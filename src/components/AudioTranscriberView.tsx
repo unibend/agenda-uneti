@@ -1,13 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
   Copy,
   Loader2,
   Mic,
   Play,
   RefreshCw,
   Sparkles,
+  Square,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -16,6 +18,12 @@ import {
   fetchAuthenticatedMediaBlobUrl,
   type SttProviderKind,
 } from '../lib/apiClient';
+import {
+  collectDroppedFiles,
+  collectInputFiles,
+  describeFileAccessError,
+  DiscoveredFile,
+} from '../lib/folderDropScanner';
 import { CourseDetail, VoiceNoteItem } from '../types/academic';
 
 interface AudioTranscriberViewProps {
@@ -27,6 +35,50 @@ interface AudioTranscriberViewProps {
   onSaveAudioRecord: (record: VoiceNoteItem) => Promise<void>;
   onDeleteAudioRecord: (id: string) => Promise<void>;
   onRegenerateReport: () => Promise<void>;
+}
+
+const AUDIO_FILE_EXT_RE = /\.(mp3|ogg|oga|wav|m4a|webm|flac|aac|opus)$/i;
+const FILE_READ_TIMEOUT_MS = 15000;
+const TRANSCRIBE_TIMEOUT_MS = 120000;
+
+function isAudioCandidate(file: File): boolean {
+  if (file.type && file.type.toLowerCase().startsWith('audio/')) return true;
+  return AUDIO_FILE_EXT_RE.test(file.name);
+}
+
+function readFileAsDataUrlSafe(file: File, pathHint: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    const timer = setTimeout(() => {
+      try {
+        reader.abort();
+      } catch {
+        // ignore abort failure
+      }
+      reject(
+        new Error(
+          `Tiempo de espera agotado al leer "${pathHint}". Verifica permisos o muévelo fuera de carpetas ocultas.`
+        )
+      );
+    }, FILE_READ_TIMEOUT_MS);
+
+    reader.onload = () => {
+      clearTimeout(timer);
+      resolve(String(reader.result || ''));
+    };
+    reader.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error(describeFileAccessError(reader.error, pathHint)));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
 }
 
 function formatDuration(sec: number): string {
@@ -97,7 +149,21 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
   const [uploadCourseId, setUploadCourseId] = useState<string>(courses[0]?.id || 'general');
   const [uploadSpeaker, setUploadSpeaker] = useState<string>('');
   const [customLoading, setCustomLoading] = useState(false);
+  const [uploadProgressLabel, setUploadProgressLabel] = useState('');
+  const [customNotice, setCustomNotice] = useState('');
   const [customError, setCustomError] = useState<string>('');
+  const [isDragging, setIsDragging] = useState(false);
+
+  const dragCounterRef = useRef(0);
+  const stopUploadRef = useRef(false);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      stopUploadRef.current = true;
+      uploadAbortRef.current?.abort();
+    };
+  }, []);
 
   const transcribeVoiceNote = async (note: VoiceNoteItem) => {
     setLoadingIds((prev) => ({ ...prev, [note.id]: true }));
@@ -177,84 +243,193 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
     }
   };
 
-  const handleCustomAudioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const processAudioBatch = async (discovered: DiscoveredFile[], readErrors: string[] = []) => {
+    const audioItems = discovered.filter((d) => isAudioCandidate(d.file));
+    const skippedCount = discovered.length - audioItems.length;
 
+    if (audioItems.length === 0) {
+      if (readErrors.length > 0) {
+        setCustomError(readErrors.join(' | '));
+      } else {
+        setCustomError(
+          'No se encontró ningún archivo de audio válido (.mp3, .ogg, .wav, .m4a, .webm, .flac).'
+        );
+      }
+      return;
+    }
+
+    stopUploadRef.current = false;
     setCustomError('');
+    setCustomNotice('');
     setCustomLoading(true);
 
+    const targetCourse = courses.find((c) => c.id === uploadCourseId);
+    const courseName = targetCourse?.name || 'General';
+    const speakerName = uploadSpeaker.trim() || targetCourse?.professor || 'Docente / Alumno';
+    const batchBaseTs = Date.now();
+    const failures: string[] = [...readErrors];
+    let savedCount = 0;
+
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('No se pudo leer el archivo de audio.'));
-        reader.readAsDataURL(file);
-      });
+      for (let idx = 0; idx < audioItems.length; idx++) {
+        if (stopUploadRef.current) break;
 
-      const commaIdx = dataUrl.indexOf(',');
-      const base64Data = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-      const targetCourse = courses.find((c) => c.id === uploadCourseId);
-      const courseName = targetCourse?.name || 'General';
-      const speakerName = uploadSpeaker.trim() || targetCourse?.professor || 'Docente / Alumno';
+        const { file, relativePath } = audioItems[idx];
+        setUploadProgressLabel(
+          audioItems.length === 1
+            ? `Transcribiendo "${file.name}"...`
+            : `Transcribiendo ${idx + 1} de ${audioItems.length}: ${file.name}`
+        );
 
-      const res = await authorizedFetch('/api/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          base64Data,
-          mimeType: file.type || file.name,
-          fileName: file.name,
-          courseName,
-          speakerHint: speakerName,
-        }),
-      });
+        const controller = new AbortController();
+        uploadAbortRef.current = controller;
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort(new DOMException('Tiempo de espera agotado.', 'AbortError'));
+        }, TRANSCRIBE_TIMEOUT_MS);
 
-      const data = (await res.json()) as {
-        transcript?: string;
-        model?: string;
-        provider?: string;
-        transcribedAt?: string;
-        error?: string;
-      };
+        try {
+          const dataUrl = await readFileAsDataUrlSafe(file, relativePath);
+          const commaIdx = dataUrl.indexOf(',');
+          const base64Data = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
 
-      if (!res.ok || !data.transcript) {
-        throw new Error(data.error || 'Error al transcribir el audio cargado.');
+          const res = await authorizedFetch('/api/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              base64Data,
+              mimeType: file.type || file.name,
+              fileName: file.name,
+              courseName,
+              speakerHint: speakerName,
+            }),
+          });
+
+          const rawBody = await res.text();
+          let data: {
+            transcript?: string;
+            model?: string;
+            provider?: string;
+            transcribedAt?: string;
+            error?: string;
+          } = {};
+          try {
+            data = JSON.parse(rawBody);
+          } catch {
+            if (!res.ok) {
+              throw new Error(`El servidor respondió HTTP ${res.status}.`);
+            }
+          }
+
+          if (!res.ok || !data.transcript) {
+            throw new Error(data.error || 'Error al transcribir el audio cargado.');
+          }
+
+          const nowIso = new Date().toISOString();
+          const modelLabel =
+            data.provider && data.model
+              ? `${data.provider}:${data.model}`
+              : data.model || sttProvider;
+
+          const newAudio: VoiceNoteItem = {
+            id: `vn-custom-${batchBaseTs}-${idx}`,
+            courseId: uploadCourseId,
+            courseName,
+            speaker: speakerName,
+            recordedAt: nowIso.slice(0, 16).replace('T', ' '),
+            durationSec: 0,
+            filename: file.name,
+            audioUrl: dataUrl,
+            audioDataUrl: dataUrl,
+            telegramMsgId: 'Subido por usuario',
+            verifiedSummary:
+              data.transcript.slice(0, 180) + (data.transcript.length > 180 ? '...' : ''),
+            extractedPoints: ['Audio subido e incluido en corpus y regeneración de reportes.'],
+            isCustom: true,
+            transcript: data.transcript,
+            transcriptModel: modelLabel,
+            transcribedAt: data.transcribedAt || nowIso,
+          };
+
+          await onSaveAudioRecord(newAudio);
+          savedCount += 1;
+        } catch (err) {
+          if (stopUploadRef.current && isAbortError(err)) {
+            failures.push(`Lote detenido por el usuario antes de completar "${file.name}".`);
+            break;
+          }
+          const msg = timedOut
+            ? 'Tiempo de espera agotado al transcribir (120 s).'
+            : err instanceof Error
+              ? err.message
+              : 'Error al procesar el archivo.';
+          failures.push(`${file.name}: ${msg}`);
+        } finally {
+          clearTimeout(timer);
+          if (uploadAbortRef.current === controller) {
+            uploadAbortRef.current = null;
+          }
+        }
       }
 
-      const nowIso = new Date().toISOString();
-      const modelLabel =
-        data.provider && data.model
-          ? `${data.provider}:${data.model}`
-          : data.model || sttProvider;
+      if (savedCount > 0) {
+        setUploadSpeaker('');
+        const skippedNote =
+          skippedCount > 0 ? ` (${skippedCount} archivos no-audio omitidos)` : '';
+        setCustomNotice(
+          savedCount === 1
+            ? `Audio transcrito y guardado correctamente.${skippedNote}`
+            : `Se transcribieron y guardaron ${savedCount} de ${audioItems.length} audios.${skippedNote}`
+        );
+      }
 
-      const newAudio: VoiceNoteItem = {
-        id: `vn-custom-${Date.now()}`,
-        courseId: uploadCourseId,
-        courseName,
-        speaker: speakerName,
-        recordedAt: nowIso.slice(0, 16).replace('T', ' '),
-        durationSec: 0,
-        filename: file.name,
-        audioUrl: dataUrl,
-        audioDataUrl: dataUrl,
-        telegramMsgId: 'Subido por usuario',
-        verifiedSummary:
-          data.transcript.slice(0, 180) + (data.transcript.length > 180 ? '...' : ''),
-        extractedPoints: ['Audio subido e incluido en corpus y regeneración de reportes.'],
-        isCustom: true,
-        transcript: data.transcript,
-        transcriptModel: modelLabel,
-        transcribedAt: data.transcribedAt || nowIso,
-      };
-
-      await onSaveAudioRecord(newAudio);
-      setUploadSpeaker('');
-    } catch (err) {
-      setCustomError(err instanceof Error ? err.message : 'Error al procesar el archivo.');
+      if (failures.length > 0) {
+        setCustomError(failures.join(' · '));
+      }
     } finally {
+      uploadAbortRef.current = null;
       setCustomLoading(false);
+      setUploadProgressLabel('');
+    }
+  };
+
+  const handleCustomAudioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    try {
+      const discovered = collectInputFiles(e.target.files);
       e.target.value = '';
+      if (discovered.length === 0) return;
+      await processAudioBatch(discovered);
+    } catch (err) {
+      e.target.value = '';
+      setCustomError(describeFileAccessError(err));
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = 0;
+    setIsDragging(false);
+    if (customLoading || batchRunning) return;
+
+    setCustomError('');
+    setCustomNotice('');
+    try {
+      const { files, readErrors } = await collectDroppedFiles(e.dataTransfer);
+      if (files.length === 0 && readErrors.length === 0) {
+        setCustomError(
+          'No se pudieron leer audios desde esa ruta (si es una carpeta oculta con "." en Linux, muévela a una carpeta normal).'
+        );
+        return;
+      }
+      await processAudioBatch(
+        files,
+        readErrors.map((r) => `${r.relativePath}: ${r.reason}`)
+      );
+    } catch (err) {
+      setCustomError(describeFileAccessError(err));
     }
   };
 
@@ -279,7 +454,31 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Action Header */}
-      <div className="rounded-lg border border-[#E2E8F0] bg-white p-5 dark:border-[#1F2937] dark:bg-[#111827]">
+      <div
+        onDragEnter={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dragCounterRef.current += 1;
+          setIsDragging(true);
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        }}
+        onDragLeave={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+          if (dragCounterRef.current === 0) setIsDragging(false);
+        }}
+        onDrop={(e) => void handleDrop(e)}
+        className={`rounded-lg border p-5 transition-colors duration-150 ${
+          isDragging
+            ? 'border-[#2563EB] bg-[#EFF6FF] dark:border-[#3B82F6] dark:bg-[#172554]/40'
+            : 'border-[#E2E8F0] bg-white dark:border-[#1F2937] dark:bg-[#111827]'
+        }`}
+      >
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="flex items-center gap-2 text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
@@ -294,13 +493,13 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
               Notas de Voz Docentes y Audios Subidos ({audios.length})
             </h2>
             <p className="mt-0.5 text-xs text-[#475569] dark:text-[#94A3B8]">
-              Los audios subidos aquí se almacenan en MongoDB GridFS + caché local, aparecen en el corpus y cuentan al regenerar los reportes.
+              Sube o arrastra uno o varios archivos de audio (.mp3, .ogg, .wav, .m4a). Se guardan en MongoDB GridFS + caché local y cuentan al regenerar reportes.
             </p>
           </div>
 
           <button
             type="button"
-            disabled={batchRunning || transcribedCount === audios.length}
+            disabled={batchRunning || customLoading || transcribedCount === audios.length}
             onClick={transcribeAllPending}
             className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#2563EB] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8] disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -324,8 +523,9 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
           <select
             value={uploadCourseId}
             onChange={(e) => setUploadCourseId(e.target.value)}
+            disabled={customLoading}
             aria-label="Materia del audio nuevo"
-            className="rounded-md border border-[#E2E8F0] bg-white px-2.5 py-2 text-xs font-medium text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9]"
+            className="rounded-md border border-[#E2E8F0] bg-white px-2.5 py-2 text-xs font-medium text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:opacity-50 dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9]"
           >
             <option value="general">General / Sin materia</option>
             {courses.map((c) => (
@@ -339,30 +539,61 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
             type="text"
             value={uploadSpeaker}
             onChange={(e) => setUploadSpeaker(e.target.value)}
+            disabled={customLoading}
             placeholder="Hablante opcional (ej. Prof. Daniel Rivero)"
-            className="flex-1 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#2563EB] focus:bg-white focus:outline-none dark:border-[#334155] dark:bg-[#0F172A] dark:text-[#F1F5F9] dark:placeholder:text-[#64748B] dark:focus:bg-[#0F172A]"
+            className="flex-1 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#2563EB] focus:bg-white focus:outline-none disabled:opacity-50 dark:border-[#334155] dark:bg-[#0F172A] dark:text-[#F1F5F9] dark:placeholder:text-[#64748B] dark:focus:bg-[#0F172A]"
           />
 
-          <label className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]">
-            {customLoading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
-            ) : (
-              <Upload className="h-3.5 w-3.5 text-[#475569] dark:text-[#94A3B8]" />
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <label
+              className={`inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] ${
+                customLoading
+                  ? 'cursor-not-allowed opacity-70'
+                  : 'cursor-pointer hover:bg-[#F8FAFC] dark:hover:bg-[#334155]'
+              }`}
+            >
+              {customLoading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
+              ) : (
+                <Upload className="h-3.5 w-3.5 text-[#475569] dark:text-[#94A3B8]" />
+              )}
+              <span>
+                {customLoading
+                  ? uploadProgressLabel || 'Transcribiendo y guardando...'
+                  : 'Subir audio(s) (.mp3 / .ogg / .wav)'}
+              </span>
+              <input
+                type="file"
+                multiple
+                accept="audio/*,.ogg,.mp3,.wav,.m4a,.webm,.flac"
+                disabled={customLoading}
+                onChange={(e) => void handleCustomAudioUpload(e)}
+                className="hidden"
+              />
+            </label>
+
+            {customLoading && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopUploadRef.current = true;
+                  uploadAbortRef.current?.abort();
+                }}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs font-medium text-[#991B1B] hover:bg-[#FEE2E2] dark:border-[#7F1D1D] dark:bg-[#450A0A]/60 dark:text-[#FCA5A5]"
+              >
+                <Square className="h-3.5 w-3.5" />
+                <span>Detener</span>
+              </button>
             )}
-            <span>
-              {customLoading
-                ? 'Transcribiendo y guardando...'
-                : 'Subir y persistir audio (.mp3 / .ogg / .wav)'}
-            </span>
-            <input
-              type="file"
-              accept="audio/*,.ogg,.mp3,.wav,.m4a"
-              disabled={customLoading}
-              onChange={handleCustomAudioUpload}
-              className="hidden"
-            />
-          </label>
+          </div>
         </div>
+
+        {customNotice && (
+          <div className="mt-3 flex items-center gap-2 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] px-3 py-2 text-xs text-[#166534] dark:border-[#14532D] dark:bg-[#052E16]/60 dark:text-[#86EFAC]">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>{customNotice}</span>
+          </div>
+        )}
 
         {customError && (
           <div className="mt-3 flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B] dark:border-[#7F1D1D] dark:bg-[#450A0A]/60 dark:text-[#FCA5A5]">
@@ -396,7 +627,7 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
       {/* Voice Note Cards */}
       {audios.length === 0 ? (
         <div className="rounded-lg border border-[#E2E8F0] bg-white p-8 text-center text-sm text-[#64748B] dark:border-[#1F2937] dark:bg-[#111827] dark:text-[#94A3B8]">
-          No hay notas de voz cargadas todavía. Sube un archivo de audio o importa un respaldo.
+          No hay notas de voz cargadas todavía. Sube o arrastra uno o varios archivos de audio.
         </div>
       ) : (
         <div className="space-y-4">
@@ -435,7 +666,7 @@ export const AudioTranscriberView: React.FC<AudioTranscriberViewProps> = ({
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      disabled={isLoading || batchRunning}
+                      disabled={isLoading || batchRunning || customLoading}
                       onClick={() => void transcribeVoiceNote(note)}
                       className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] transition-colors hover:border-[#2563EB] hover:text-[#2563EB] disabled:opacity-50 dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:border-[#3B82F6] dark:hover:text-[#60A5FA]"
                     >

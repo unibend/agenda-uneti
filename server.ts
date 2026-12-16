@@ -717,10 +717,24 @@ async function startServer() {
     }
   });
 
+  const inferDocumentMime = (rawMime?: string, rawFilename?: string): string => {
+    const lowerMime = (rawMime || '').toLowerCase().trim();
+    if (lowerMime.startsWith('image/') || lowerMime === 'application/pdf') {
+      return lowerMime === 'image/jpg' ? 'image/jpeg' : lowerMime;
+    }
+    const lowerName = (rawFilename || '').toLowerCase();
+    if (lowerName.endsWith('.png')) return 'image/png';
+    if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+    if (lowerName.endsWith('.webp')) return 'image/webp';
+    if (lowerName.endsWith('.gif')) return 'image/gif';
+    return 'application/pdf';
+  };
+
   app.post('/api/analyze-pdf', requireFirebaseAuth, async (req, res) => {
     try {
       const {
         base64Data,
+        mimeType,
         extractedText,
         filename,
         courseHint,
@@ -730,6 +744,7 @@ async function startServer() {
         saveToDb,
       } = req.body as {
         base64Data?: string;
+        mimeType?: string;
         extractedText?: string;
         filename?: string;
         courseHint?: string;
@@ -741,15 +756,19 @@ async function startServer() {
 
       const uid = req.authUser!.uid;
       const cleanExtracted = (extractedText || '').trim();
+      const resolvedMime = inferDocumentMime(mimeType, filename);
+      const isImage = resolvedMime.startsWith('image/');
 
       if ((!base64Data || typeof base64Data !== 'string') && !cleanExtracted) {
-        return res.status(400).json({ error: 'Proporciona el archivo PDF o su texto extraído.' });
+        return res
+          .status(400)
+          .json({ error: 'Proporciona el archivo PDF/imagen o su texto extraído.' });
       }
 
       const workspaceData = isDbConnected() ? await hydrateUserWorkspace(uid) : null;
       const activeProvider = workspaceData?.config.aiProvider || 'gemini';
 
-      if (activeProvider === 'openai-compatible' && !cleanExtracted) {
+      if (!isImage && activeProvider === 'openai-compatible' && !cleanExtracted) {
         return res.status(400).json({
           error:
             'El proveedor OpenAI-compatible requiere preparar el texto del PDF en el navegador antes de enviarlo.',
@@ -781,14 +800,22 @@ async function startServer() {
       };
 
       const promptParts = [
-        `Analiza este documento PDF universitario (${filename || 'documento.pdf'}${courseHint ? `, pista de materia: ${courseHint}` : ''}).`,
-        'Extrae el título del documento, a qué materia de UNETI corresponde (o "general" si aplica a toda la malla), un resumen ejecutivo fiel, el texto/contenido clave completo en formato limpio, todas las fechas límite con ponderación, todos los requisitos técnicos o académicos, y cualquier posible discrepancia o regla estricta. Responde en español.',
+        isImage
+          ? `Analiza esta imagen académica universitaria (${filename || 'imagen.png'}${courseHint ? `, pista de materia: ${courseHint}` : ''}) que puede ser una captura, horario, rúbrica, guía o foto de pizarra.`
+          : `Analiza este documento PDF universitario (${filename || 'documento.pdf'}${courseHint ? `, pista de materia: ${courseHint}` : ''}).`,
+        isImage
+          ? 'Transcribe fielmente todo el texto visible en la imagen, extrae el título, a qué materia de UNETI corresponde (o "general" si aplica a toda la malla), un resumen ejecutivo fiel, todas las fechas límite con ponderación, requisitos técnicos o académicos, y posibles discrepancias o reglas estrictas. Responde en español.'
+          : 'Extrae el título del documento, a qué materia de UNETI corresponde (o "general" si aplica a toda la malla), un resumen ejecutivo fiel, el texto/contenido clave completo en formato limpio, todas las fechas límite con ponderación, todos los requisitos técnicos o académicos, y cualquier posible discrepancia o regla estricta. Responde en español.',
         cleanExtracted
           ? `\nTEXTO EXTRAÍDO EN EL NAVEGADOR:\n${cleanExtracted.slice(0, 65000)}`
           : '',
       ]
         .filter(Boolean)
         .join('\n');
+
+      const shouldSendInlineMedia = Boolean(
+        base64Data && (isImage || (activeProvider === 'gemini' && !cleanExtracted))
+      );
 
       const aiResponse = await generateStructuredJson<{
         title?: string;
@@ -803,8 +830,9 @@ async function startServer() {
         uid,
         prompt: promptParts,
         geminiSchema: pdfSchema,
-        pdfInlineBase64:
-          activeProvider === 'gemini' && !cleanExtracted ? base64Data : undefined,
+        inlineMedia: shouldSendInlineMedia
+          ? { mimeType: resolvedMime, data: base64Data! }
+          : undefined,
         jsonShapeHint:
           '{"title": string, "courseIdGuess": string, "courseName": string, "summary": string, "extractedText": string, "keyDeadlines": string[], "keyRequirements": string[], "discrepancies": string[]}',
       });
@@ -829,14 +857,14 @@ async function startServer() {
         let pdfUrl = '';
 
         if (base64Data) {
-          const pdfBuffer = Buffer.from(base64Data, 'base64');
-          if (pdfBuffer.length > 0) {
+          const docBuffer = Buffer.from(base64Data, 'base64');
+          if (docBuffer.length > 0) {
             const { uploadBufferToGridFs } = await import('./src/server/db/repository.ts');
             gridFsFileId = await uploadBufferToGridFs({
               uid,
-              filename: filename || `${recordId}.pdf`,
-              contentType: 'application/pdf',
-              buffer: pdfBuffer,
+              filename: filename || (isImage ? `${recordId}.png` : `${recordId}.pdf`),
+              contentType: resolvedMime,
+              buffer: docBuffer,
               kind: 'pdf',
               itemId: recordId,
             });
@@ -848,8 +876,8 @@ async function startServer() {
           id: recordId,
           courseId: resolvedCourseId,
           courseName: resolvedCourseName,
-          filename: filename || `${recordId}.pdf`,
-          title: parsed.title || filename || 'Documento PDF',
+          filename: filename || (isImage ? `${recordId}.png` : `${recordId}.pdf`),
+          title: parsed.title || filename || (isImage ? 'Imagen Académica' : 'Documento PDF'),
           fileSizeBytes: Number(fileSizeBytes || 0),
           pdfUrl,
           gridFsFileId,
@@ -870,9 +898,9 @@ async function startServer() {
         provider: aiResponse.provider,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Error al analizar PDF.';
-      console.error('PDF analysis error:', message);
-      return handleServerError(res, error, 'Error al analizar PDF.');
+      const message = error instanceof Error ? error.message : 'Error al analizar documento.';
+      console.error('PDF/Image analysis error:', message);
+      return handleServerError(res, error, 'Error al analizar documento.');
     }
   });
 

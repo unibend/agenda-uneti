@@ -95,7 +95,7 @@ export const OnboardingGuide: React.FC<OnboardingGuideProps> = ({
               <span>02. Fuentes académicas o respaldo</span>
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-[#475569] dark:text-[#94A3B8]">
-              Sincroniza tu cuenta UNETI Moodle en Configuración, sube chats JSON / PDFs / audios o importa un respaldo v1.0.
+              Sincroniza tu cuenta UNETI Moodle en Configuración, sube chats JSON, PDFs, imágenes o audios, o importa un respaldo v1.0.
             </p>
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-3">
@@ -113,7 +113,7 @@ export const OnboardingGuide: React.FC<OnboardingGuideProps> = ({
               className="inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] hover:underline dark:text-[#60A5FA]"
             >
               <Files className="h-3.5 w-3.5" />
-              <span>Subir PDF</span>
+              <span>Subir PDF / Imagen</span>
             </button>
             <button
               type="button"

@@ -100,7 +100,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; Icon: typeof CalendarCloc
   { id: 'courses', label: 'Requisitos por Materia', Icon: BookOpen },
   { id: 'ask', label: 'Preguntar al Corpus', Icon: MessageSquareText },
   { id: 'audio', label: 'Transcripción de Audios', Icon: Mic },
-  { id: 'pdfs', label: 'Documentos PDF', Icon: Files },
+  { id: 'pdfs', label: 'PDFs e Imágenes', Icon: Files },
   { id: 'report', label: 'Reporte Ejecutivo', Icon: FileText },
   { id: 'analyzer', label: 'Analizar Otro Chat', Icon: FileJson },
   { id: 'settings', label: 'Configuración', Icon: Settings },
@@ -111,7 +111,7 @@ const VIEW_TITLE: Record<ActiveTab, string> = {
   courses: 'Requisitos de Proyecto y Reglas por Materia',
   ask: 'Preguntar a la IA sobre el Corpus',
   audio: 'Centro de Transcripción de Notas de Voz',
-  pdfs: 'Documentos PDF Oficiales y Guías',
+  pdfs: 'Documentos PDF e Imágenes',
   report: 'Reporte Ejecutivo y Auditoría de Conflictos',
   analyzer: 'Importación y Reemplazo de Chats JSON',
   settings: 'Configuración, Conexiones y Respaldos',
@@ -423,7 +423,7 @@ export default function App() {
         : [finalPdf, ...prev];
     });
     await markPendingRegeneration();
-    showNotice(`PDF "${finalPdf.title}" guardado. Regenera el reporte para integrarlo.`);
+    showNotice(`Archivo "${finalPdf.title}" guardado. Regenera el reporte para integrarlo.`);
   };
 
   const handleDeletePdf = async (id: string) => {

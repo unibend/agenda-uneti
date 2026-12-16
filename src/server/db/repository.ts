@@ -839,6 +839,18 @@ export async function upsertUserPdf(
 
   let nextPdf = { ...pdf };
   if (!nextPdf.gridFsFileId && nextPdf.pdfDataUrl && nextPdf.pdfDataUrl.includes(',')) {
+    const mimeMatch = /^data:([^;]+);base64,/i.exec(nextPdf.pdfDataUrl);
+    const lowerName = (nextPdf.filename || '').toLowerCase();
+    const fallbackMime = lowerName.endsWith('.png')
+      ? 'image/png'
+      : lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')
+        ? 'image/jpeg'
+        : lowerName.endsWith('.webp')
+          ? 'image/webp'
+          : lowerName.endsWith('.gif')
+            ? 'image/gif'
+            : 'application/pdf';
+    const contentType = mimeMatch?.[1] || fallbackMime;
     const commaIdx = nextPdf.pdfDataUrl.indexOf(',');
     const b64 = nextPdf.pdfDataUrl.slice(commaIdx + 1);
     const buffer = Buffer.from(b64, 'base64');
@@ -846,7 +858,7 @@ export async function upsertUserPdf(
       const fileId = await uploadBufferToGridFs({
         uid,
         filename: nextPdf.filename || `${nextPdf.id}.pdf`,
-        contentType: 'application/pdf',
+        contentType,
         buffer,
         kind: 'pdf',
         itemId: nextPdf.id,

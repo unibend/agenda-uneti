@@ -283,6 +283,7 @@ export async function importBackupForUser(params: {
     }
 
     let mediaBuffer: Buffer | null = null;
+    let mediaMime = 'application/pdf';
 
     if (zipArchive) {
       const candidateEntry =
@@ -303,7 +304,16 @@ export async function importBackupForUser(params: {
       const parsedData = parseDataUrlBuffer(rawPdf.pdfDataUrl);
       if (parsedData) {
         mediaBuffer = parsedData.buffer;
+        mediaMime = parsedData.mimeType || mediaMime;
       }
+    }
+
+    const lowerPdfName = (rawPdf.filename || '').toLowerCase();
+    if (mediaMime === 'application/pdf') {
+      if (lowerPdfName.endsWith('.png')) mediaMime = 'image/png';
+      else if (lowerPdfName.endsWith('.jpg') || lowerPdfName.endsWith('.jpeg')) mediaMime = 'image/jpeg';
+      else if (lowerPdfName.endsWith('.webp')) mediaMime = 'image/webp';
+      else if (lowerPdfName.endsWith('.gif')) mediaMime = 'image/gif';
     }
 
     const cleanPdf: StoredPdfRecord = { ...rawPdf };
@@ -314,7 +324,7 @@ export async function importBackupForUser(params: {
       const gridFsFileId = await uploadBufferToGridFs({
         uid,
         filename: rawPdf.filename || `${rawPdf.id}.pdf`,
-        contentType: 'application/pdf',
+        contentType: mediaMime,
         buffer: mediaBuffer,
         kind: 'pdf',
         itemId: rawPdf.id,
