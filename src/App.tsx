@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertCircle,
@@ -20,6 +20,7 @@ import {
   Settings,
   Sun,
   User as UserIcon,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { useTheme } from './hooks/useTheme';
@@ -48,19 +49,21 @@ import {
   type BackupPreviewInfo,
 } from './db/indexedDb';
 import {
-  authorizedFetch,
   deleteRemoteAudio,
   deleteRemotePdf,
   deleteRemoteThread,
   exportBackupRemote,
+  fetchReportJobStatus,
   fetchWorkspace,
   importBackupRemote,
+  isTransientNetworkError,
   pingHealth,
   saveRemoteAudio,
   saveRemoteChat,
   saveRemoteCompletionMap,
   saveRemotePdf,
   saveRemoteThread,
+  startReportRegenerationJob,
   type BackupImportMode,
   type PublicUserConfigSummary,
   type ServerHealthStatus,
@@ -74,12 +77,9 @@ import {
   AcademicReportState,
   AskChatThread,
   CompletionStatus,
-  CourseDetail,
   CourseId,
-  DeadlineItem,
-  DiscrepancyItem,
-  MissingArtifactItem,
   MoodleSnapshotPayload,
+  ReportJobSummary,
   StoredChatRecord,
   StoredPdfRecord,
   VoiceNoteItem,
@@ -151,7 +151,11 @@ export default function App() {
   const [chatThreads, setChatThreads] = useState<AskChatThread[]>([]);
   const [pendingRegeneration, setPendingRegeneration] = useState(false);
 
-  const [regenerating, setRegenerating] = useState(false);
+  const [startingRegen, setStartingRegen] = useState(false);
+  const [activeReportJob, setActiveReportJob] = useState<ReportJobSummary | null>(null);
+  const [queuedOfflineRegen, setQueuedOfflineRegen] = useState(false);
+  const [reportNetworkPaused, setReportNetworkPaused] = useState(false);
+  const startingRegenRef = useRef(false);
   const [exportingBackup, setExportingBackup] = useState(false);
   const [importingBackup, setImportingBackup] = useState(false);
   const [backupImportPending, setBackupImportPending] = useState<{
@@ -160,6 +164,13 @@ export default function App() {
   } | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+
+  const regenerating =
+    startingRegen ||
+    Boolean(
+      activeReportJob &&
+        (activeReportJob.status === 'queued' || activeReportJob.status === 'running')
+    );
 
   const handlePingServer = useCallback(async () => {
     setCheckingHealth(true);
@@ -249,6 +260,8 @@ export default function App() {
       setPendingRegeneration(localData.pendingRegeneration);
       setUserConfig(localData.userConfig || null);
       setMoodleSnapshot(localData.moodleSnapshot || null);
+      setActiveReportJob(localData.activeReportJob || null);
+      setQueuedOfflineRegen(Boolean(localData.queuedReportRegeneration));
       setSelectedCourseId(localData.reportState.courses[0]?.id || '');
 
       try {
@@ -300,6 +313,31 @@ export default function App() {
           setPendingRegeneration(remote.pendingRegeneration);
           setSelectedCourseId(remote.reportState.courses[0]?.id || '');
         }
+
+        const remoteJob = remote.activeReportJob || null;
+        const localJob = localData.activeReportJob || null;
+        if (remoteJob && (remoteJob.status === 'queued' || remoteJob.status === 'running')) {
+          setActiveReportJob(remoteJob);
+          await setMetaValue('activeReportJob', remoteJob, uid).catch(() => undefined);
+        } else if (
+          localJob &&
+          (localJob.status === 'queued' || localJob.status === 'running')
+        ) {
+          setActiveReportJob(null);
+          await setMetaValue('activeReportJob', null, uid).catch(() => undefined);
+          if (
+            remoteJob?.status === 'completed' ||
+            remote.reportState.version > localData.reportState.version
+          ) {
+            setBannerNotice(
+              `El reporte en segundo plano (v${remote.reportState.version}) finalizó mientras la app estaba cerrada.`
+            );
+          } else if (remoteJob?.status === 'failed') {
+            setBannerError(
+              remoteJob.error || 'La generación del reporte en segundo plano falló.'
+            );
+          }
+        }
       } catch {
         // Keep hydrated local userConfig & moodleSnapshot when offline or server is unreachable
       }
@@ -319,6 +357,9 @@ export default function App() {
       setHydrated(false);
       setUserConfig(null);
       setMoodleSnapshot(null);
+      setActiveReportJob(null);
+      setQueuedOfflineRegen(false);
+      setReportNetworkPaused(false);
       return;
     }
     void hydrateForUser(authUser.uid);
@@ -502,125 +543,255 @@ export default function App() {
     }
   };
 
-  const handleRegenerateReport = async () => {
-    setRegenerating(true);
-    setBannerError(null);
-    setBannerNotice(null);
-
-    try {
-      const res = await authorizedFetch('/api/regenerate-report', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chats: chats.map((c) => ({
-            courseId: c.courseId,
-            courseCode: c.courseCode,
-            courseName: c.courseName,
-            telegramTitle: c.telegramTitle,
-            filename: c.filename,
-            messageCount: c.messageCount,
-            dateRange: c.dateRange,
-            formattedCorpus: c.formattedCorpus,
-          })),
-          audios: audios.map((a) => ({
-            id: a.id,
-            courseId: a.courseId,
-            courseName: a.courseName,
-            speaker: a.speaker,
-            recordedAt: a.recordedAt,
-            durationSec: a.durationSec,
-            filename: a.filename,
-            telegramMsgId: a.telegramMsgId,
-            verifiedSummary: a.verifiedSummary,
-            extractedPoints: a.extractedPoints,
-            transcript: a.transcript,
-            isCustom: a.isCustom,
-          })),
-          pdfs: pdfs.map((p) => ({
-            id: p.id,
-            courseId: p.courseId,
-            courseName: p.courseName,
-            filename: p.filename,
-            title: p.title,
-            summary: p.summary,
-            extractedText: p.extractedText,
-            keyDeadlines: p.keyDeadlines,
-            keyRequirements: p.keyRequirements,
-            discrepancies: p.discrepancies,
-          })),
-          currentCourses: reportState.courses,
-          referenceDate: REPORT_REFERENCE_DATE,
-        }),
-      });
-
-      const data = (await res.json()) as {
-        regenerated?: {
-          executiveSummary: string;
-          deadlines: DeadlineItem[];
-          courses: CourseDetail[];
-          discrepancies: DiscrepancyItem[];
-          missingArtifacts: MissingArtifactItem[];
-        };
-        generatedAt?: string;
-        error?: string;
-      };
-
-      if (!res.ok || !data.regenerated) {
-        throw new Error(data.error || 'No se pudo regenerar el reporte.');
-      }
-
-      const nextMissing = Array.isArray(data.regenerated.missingArtifacts)
-        ? data.regenerated.missingArtifacts
-        : reportState.missingArtifacts;
-
-      const totalMessages = chats.reduce((acc, c) => acc + (c.messageCount || 0), 0);
-      const totalVoiceRefs = chats.reduce((acc, c) => acc + (c.voiceRefsCount || 0), 0);
-      const seededAudioCount = audios.filter((a) => !a.isCustom).length;
-
-      const nextState: AcademicReportState = {
-        version: reportState.version + 1,
-        generatedAt: data.generatedAt || new Date().toISOString(),
-        generatedBy: 'gemini-regenerated',
-        executiveSummary: data.regenerated.executiveSummary || reportState.executiveSummary,
-        auditStats: {
-          totalChatsAnalyzed: chats.length,
-          totalMessagesProcessed: totalMessages,
-          totalVoiceFilesAvailable: audios.length,
-          totalPdfDocuments: pdfs.length,
-          unexportedVoiceNotesCount: Math.max(0, totalVoiceRefs - seededAudioCount),
-          unexportedPdfCount: nextMissing.filter((item) => item.artifactType === 'PDF').length,
-          dateWindow: REPORT_REFERENCE_DATE,
-        },
-        deadlines:
-          Array.isArray(data.regenerated.deadlines) && data.regenerated.deadlines.length > 0
-            ? data.regenerated.deadlines
-            : reportState.deadlines,
-        courses:
-          Array.isArray(data.regenerated.courses) && data.regenerated.courses.length > 0
-            ? data.regenerated.courses
-            : reportState.courses,
-        discrepancies: Array.isArray(data.regenerated.discrepancies)
-          ? data.regenerated.discrepancies
-          : reportState.discrepancies,
-        missingArtifacts: nextMissing,
-      };
-
-      await setMetaValue('reportState', nextState, currentUid);
-      await setMetaValue('pendingRegeneration', false, currentUid);
+  const applyCompletedReportState = useCallback(
+    async (nextState: AcademicReportState, fromBackground = false) => {
+      await setMetaValue('reportState', nextState, currentUid).catch(() => undefined);
+      await setMetaValue('pendingRegeneration', false, currentUid).catch(() => undefined);
+      await setMetaValue('activeReportJob', null, currentUid).catch(() => undefined);
+      await setMetaValue('queuedReportRegeneration', false, currentUid).catch(() => undefined);
 
       setReportState(nextState);
       setPendingRegeneration(false);
+      setActiveReportJob(null);
+      setQueuedOfflineRegen(false);
+      setReportNetworkPaused(false);
+      setSelectedCourseId((prev) => prev || nextState.courses[0]?.id || '');
       showNotice(
-        `Reporte regenerado (v${nextState.version}) integrando ${chats.length} chats, ${audios.length} audios y ${pdfs.length} PDFs.`
+        fromBackground
+          ? `Reporte regenerado en segundo plano (v${nextState.version}) y sincronizado.`
+          : `Reporte regenerado (v${nextState.version}) integrando ${nextState.auditStats.totalChatsAnalyzed} chats, ${nextState.auditStats.totalVoiceFilesAvailable} audios y ${nextState.auditStats.totalPdfDocuments} documentos.`
       );
-    } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Error inesperado al regenerar el reporte.'
-      );
-    } finally {
-      setRegenerating(false);
+    },
+    [currentUid]
+  );
+
+  const handleRegenerateReport = useCallback(async () => {
+    if (startingRegenRef.current) return;
+    if (
+      activeReportJob &&
+      (activeReportJob.status === 'queued' || activeReportJob.status === 'running')
+    ) {
+      return;
     }
-  };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setQueuedOfflineRegen(true);
+      await setMetaValue('queuedReportRegeneration', true, currentUid).catch(() => undefined);
+      showNotice(
+        'Sin conexión a internet: la regeneración del reporte quedó en cola y comenzará automáticamente al reconectar.'
+      );
+      return;
+    }
+
+    startingRegenRef.current = true;
+    setStartingRegen(true);
+    setBannerError(null);
+    setBannerNotice(null);
+    setReportNetworkPaused(false);
+
+    const payload = {
+      chats: chats.map((c) => ({
+        courseId: c.courseId,
+        courseCode: c.courseCode,
+        courseName: c.courseName,
+        telegramTitle: c.telegramTitle,
+        filename: c.filename,
+        messageCount: c.messageCount,
+        dateRange: c.dateRange,
+        formattedCorpus: c.formattedCorpus,
+        analysis: c.analysis,
+      })),
+      audios: audios.map((a) => ({
+        id: a.id,
+        courseId: a.courseId,
+        courseName: a.courseName,
+        speaker: a.speaker,
+        recordedAt: a.recordedAt,
+        durationSec: a.durationSec,
+        filename: a.filename,
+        telegramMsgId: a.telegramMsgId,
+        verifiedSummary: a.verifiedSummary,
+        extractedPoints: a.extractedPoints,
+        transcript: a.transcript,
+        isCustom: a.isCustom,
+      })),
+      pdfs: pdfs.map((p) => ({
+        id: p.id,
+        courseId: p.courseId,
+        courseName: p.courseName,
+        filename: p.filename,
+        title: p.title,
+        summary: p.summary,
+        extractedText: p.extractedText,
+        keyDeadlines: p.keyDeadlines,
+        keyRequirements: p.keyRequirements,
+        discrepancies: p.discrepancies,
+      })),
+      currentCourses: reportState.courses as unknown as Array<Record<string, unknown>>,
+      referenceDate: REPORT_REFERENCE_DATE,
+    };
+
+    try {
+      let started: { job: ReportJobSummary; alreadyRunning: boolean };
+      try {
+        started = await startReportRegenerationJob(payload);
+      } catch (firstErr) {
+        if (!isTransientNetworkError(firstErr)) {
+          throw firstErr;
+        }
+        // Retry once after brief wake-up delay before queueing offline
+        await new Promise((r) => setTimeout(r, 1400));
+        started = await startReportRegenerationJob(payload);
+      }
+
+      setActiveReportJob(started.job);
+      setQueuedOfflineRegen(false);
+      await setMetaValue('activeReportJob', started.job, currentUid).catch(() => undefined);
+      await setMetaValue('queuedReportRegeneration', false, currentUid).catch(() => undefined);
+    } catch (err) {
+      if (isTransientNetworkError(err)) {
+        setQueuedOfflineRegen(true);
+        await setMetaValue('queuedReportRegeneration', true, currentUid).catch(() => undefined);
+        showNotice(
+          'Conexión interrumpida al enviar la solicitud: la regeneración quedó en cola y comenzará automáticamente al recuperar red.'
+        );
+      } else {
+        setBannerError(
+          err instanceof Error ? err.message : 'Error inesperado al regenerar el reporte.'
+        );
+      }
+    } finally {
+      startingRegenRef.current = false;
+      setStartingRegen(false);
+    }
+  }, [activeReportJob, audios, chats, currentUid, pdfs, reportState.courses]);
+
+  // Background report polling + screen wake / reconnect recovery + offline queue flush
+  useEffect(() => {
+    if (!hydrated || !currentUid) return;
+
+    const isJobActive = Boolean(
+      activeReportJob &&
+        (activeReportJob.status === 'queued' || activeReportJob.status === 'running')
+    );
+
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveNetErrors = 0;
+
+    const pollOnce = async () => {
+      if (cancelled || !activeReportJob) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setReportNetworkPaused(true);
+        return;
+      }
+
+      try {
+        const res = await fetchReportJobStatus(activeReportJob.jobId);
+        if (cancelled) return;
+        consecutiveNetErrors = 0;
+        setReportNetworkPaused(false);
+
+        if (!res.job) {
+          setActiveReportJob(null);
+          await setMetaValue('activeReportJob', null, currentUid).catch(() => undefined);
+          return;
+        }
+
+        if (res.job.status === 'completed') {
+          if (res.reportState) {
+            await applyCompletedReportState(res.reportState, false);
+          } else {
+            const ws = await fetchWorkspace();
+            await applyCompletedReportState(ws.reportState, true);
+          }
+          return;
+        }
+
+        if (res.job.status === 'failed') {
+          setActiveReportJob(null);
+          await setMetaValue('activeReportJob', null, currentUid).catch(() => undefined);
+          setBannerError(res.job.error || 'No se pudo regenerar el reporte.');
+          return;
+        }
+
+        setActiveReportJob(res.job);
+        await setMetaValue('activeReportJob', res.job, currentUid).catch(() => undefined);
+      } catch (err) {
+        if (cancelled) return;
+        if (isTransientNetworkError(err)) {
+          consecutiveNetErrors += 1;
+          setReportNetworkPaused(true);
+        } else {
+          setActiveReportJob(null);
+          await setMetaValue('activeReportJob', null, currentUid).catch(() => undefined);
+          setBannerError(
+            err instanceof Error ? err.message : 'Error al verificar el estado del reporte.'
+          );
+          return;
+        }
+      }
+
+      if (!cancelled) {
+        const delayMs =
+          consecutiveNetErrors > 0
+            ? Math.min(12000, 3500 * Math.pow(1.5, Math.min(3, consecutiveNetErrors)))
+            : 3500;
+        pollTimer = setTimeout(() => {
+          void pollOnce();
+        }, delayMs);
+      }
+    };
+
+    if (isJobActive) {
+      pollTimer = setTimeout(() => {
+        void pollOnce();
+      }, 2500);
+    } else if (
+      queuedOfflineRegen &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      pollTimer = setTimeout(() => {
+        if (!cancelled) void handleRegenerateReport();
+      }, 900);
+    }
+
+    const handleWakeOrReconnect = () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+      // Give mobile OS radios ~700ms after waking screen before checking server
+      setTimeout(() => {
+        if (cancelled) return;
+        if (isJobActive) {
+          if (pollTimer) clearTimeout(pollTimer);
+          void pollOnce();
+        } else if (queuedOfflineRegen) {
+          void handleRegenerateReport();
+        }
+      }, 700);
+    };
+
+    window.addEventListener('online', handleWakeOrReconnect);
+    window.addEventListener('focus', handleWakeOrReconnect);
+    document.addEventListener('visibilitychange', handleWakeOrReconnect);
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
+      window.removeEventListener('online', handleWakeOrReconnect);
+      window.removeEventListener('focus', handleWakeOrReconnect);
+      document.removeEventListener('visibilitychange', handleWakeOrReconnect);
+    };
+  }, [
+    activeReportJob,
+    applyCompletedReportState,
+    currentUid,
+    handleRegenerateReport,
+    hydrated,
+    queuedOfflineRegen,
+  ]);
 
   const handleExportBackup = async () => {
     if (exportingBackup) return;
@@ -1117,6 +1288,67 @@ export default function App() {
         )}
 
         <main className="mx-auto max-w-[1280px] space-y-5 p-4 md:p-6">
+          {(regenerating || queuedOfflineRegen) && (
+            <div
+              className={`no-print flex flex-col gap-2.5 rounded-lg border px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between ${
+                queuedOfflineRegen || reportNetworkPaused
+                  ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#92400E] dark:border-[#78350F] dark:bg-[#451A03]/50 dark:text-[#FDE68A]'
+                  : 'border-[#BFDBFE] bg-[#EFF6FF] text-[#1E3A8A] dark:border-[#1E3A8A] dark:bg-[#172554]/50 dark:text-[#BFDBFE]'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                {queuedOfflineRegen || reportNetworkPaused ? (
+                  <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706] dark:text-[#FBBF24]" />
+                ) : (
+                  <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
+                )}
+                <div className="space-y-0.5">
+                  <div className="font-semibold">
+                    {queuedOfflineRegen
+                      ? 'Regeneración en cola sin conexión'
+                      : reportNetworkPaused
+                        ? 'Generando en el servidor (esperando reconexión para actualizar pantalla)'
+                        : 'Generando reporte académico en segundo plano'}
+                  </div>
+                  <div className="text-[11px] opacity-90">
+                    {queuedOfflineRegen
+                      ? 'Se iniciará automáticamente en cuanto vuelvas a tener internet.'
+                      : activeReportJob?.stage || 'Iniciando proceso en el servidor...'}
+                    {!queuedOfflineRegen && activeReportJob?.activeModel && (
+                      <span className="ml-2 font-mono tabular-nums">
+                        · {activeReportJob.activeModel}
+                        {activeReportJob.attempt > 0
+                          ? ` (${activeReportJob.attempt}/${activeReportJob.maxAttempts})`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                  {!queuedOfflineRegen && (
+                    <div className="text-[11px] opacity-80">
+                      Puedes cambiar de pestaña, bloquear la pantalla o cerrar la app; el servidor continuará generando el reporte.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {queuedOfflineRegen && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQueuedOfflineRegen(false);
+                    void setMetaValue('queuedReportRegeneration', false, currentUid).catch(
+                      () => undefined
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-[#F59E0B]/40 bg-white/80 px-2.5 py-1.5 text-xs font-medium text-[#92400E] hover:bg-white dark:border-[#78350F] dark:bg-[#451A03] dark:text-[#FDE68A]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>Cancelar cola</span>
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="no-print">
             <PWAInstallBanner
               dismissed={pwaBannerDismissed}

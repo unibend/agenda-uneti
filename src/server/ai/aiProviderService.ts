@@ -1,4 +1,4 @@
-import { GoogleGenAI, type Schema } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, type Schema } from '@google/genai';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import {
@@ -22,6 +22,188 @@ export class SsrfBlockedError extends Error {
     super(message);
     this.name = 'SsrfBlockedError';
   }
+}
+
+export class AiFriendlyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AiFriendlyError';
+  }
+}
+
+export interface AiProgressEvent {
+  attempt: number;
+  maxAttempts: number;
+  model: string;
+  provider: AiProviderKind;
+  stage: string;
+}
+
+interface ParsedAiError {
+  status?: number;
+  apiStatus?: string;
+  rawMessage: string;
+  isTransient: boolean;
+  isTimeout: boolean;
+  isAuthError: boolean;
+  isInvalidArg: boolean;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseAiError(err: unknown): ParsedAiError {
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+  let status: number | undefined;
+  let apiStatus: string | undefined;
+  let nestedMessage = rawMessage;
+
+  if (err && typeof err === 'object') {
+    const anyErr = err as { status?: number; code?: number; statusCode?: number };
+    if (typeof anyErr.status === 'number') status = anyErr.status;
+    else if (typeof anyErr.statusCode === 'number') status = anyErr.statusCode;
+    else if (typeof anyErr.code === 'number') status = anyErr.code;
+  }
+
+  // Extract JSON payload embedded inside SDK error messages if present
+  const jsonStart = rawMessage.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(rawMessage.slice(jsonStart)) as {
+        error?: { code?: number; message?: string; status?: string };
+        code?: number;
+        message?: string;
+        status?: string;
+      };
+      const inner = parsed.error || parsed;
+      if (typeof inner.code === 'number') status = inner.code;
+      if (typeof inner.status === 'string') apiStatus = inner.status;
+      if (typeof inner.message === 'string' && inner.message) {
+        nestedMessage = inner.message;
+      }
+    } catch {
+      // Ignore partial JSON
+    }
+  }
+
+  const lower = `${rawMessage} ${nestedMessage}`.toLowerCase();
+  if (!status) {
+    if (/\b503\b/.test(lower) || lower.includes('unavailable')) status = 503;
+    else if (/\b429\b/.test(lower) || lower.includes('resource_exhausted')) status = 429;
+    else if (/\b504\b/.test(lower)) status = 504;
+    else if (/\b502\b/.test(lower)) status = 502;
+    else if (/\b500\b/.test(lower)) status = 500;
+    else if (/\b403\b/.test(lower)) status = 403;
+    else if (/\b401\b/.test(lower)) status = 401;
+    else if (/\b400\b/.test(lower)) status = 400;
+  }
+
+  const isTimeout =
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('tiempo de espera') ||
+    lower.includes('etimedout');
+
+  const isAuthError =
+    status === 401 ||
+    status === 403 ||
+    lower.includes('permission_denied') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid');
+
+  const isInvalidArg = status === 400 && !isTimeout;
+
+  const isTransient =
+    isTimeout ||
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    apiStatus === 'UNAVAILABLE' ||
+    apiStatus === 'RESOURCE_EXHAUSTED' ||
+    apiStatus === 'INTERNAL' ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('rate limit') ||
+    lower.includes('econnreset') ||
+    lower.includes('econnrefused') ||
+    lower.includes('fetch failed') ||
+    lower.includes('socket hang up');
+
+  return {
+    status,
+    apiStatus,
+    rawMessage: nestedMessage || rawMessage,
+    isTransient,
+    isTimeout,
+    isAuthError,
+    isInvalidArg,
+  };
+}
+
+export function formatFriendlyAiError(
+  err: unknown,
+  opts?: { usedFallback?: boolean }
+): string {
+  if (err instanceof AiFriendlyError) {
+    return err.message;
+  }
+  const info = parseAiError(err);
+  if (info.isAuthError) {
+    return 'La API key de IA fue rechazada o no tiene permisos suficientes. Verifica tu clave en Configuración → Conexiones y Datos.';
+  }
+  if (info.status === 503 || info.apiStatus === 'UNAVAILABLE') {
+    return opts?.usedFallback
+      ? 'El modelo de IA está saturado temporalmente (error 503 / alta demanda). Se reintentó con el modelo principal y el modelo de respaldo configurado sin éxito; intenta de nuevo en unos minutos o cambia de proveedor en Configuración.'
+      : 'El modelo de IA está saturado temporalmente (error 503 / alta demanda). Se agotaron los reintentos con el mismo modelo seleccionado; intenta de nuevo en unos minutos o activa un modelo de respaldo opcional en Configuración.';
+  }
+  if (info.status === 429 || info.apiStatus === 'RESOURCE_EXHAUSTED') {
+    return opts?.usedFallback
+      ? 'Se alcanzó el límite de solicitudes o cuota (error 429) tanto en el modelo principal como en el respaldo. Espera unos momentos o cambia de proveedor en Configuración.'
+      : 'Se alcanzó el límite de solicitudes o cuota (error 429) tras los reintentos en el mismo modelo. Espera unos momentos, activa un modelo de respaldo en Configuración o cambia de proveedor.';
+  }
+  if (info.isTimeout) {
+    return opts?.usedFallback
+      ? 'La solicitud a la IA tardó demasiado y agotó el tiempo de espera tanto en el modelo principal como en el respaldo. Intenta nuevamente en unos momentos.'
+      : 'La solicitud a la IA tardó demasiado y agotó el tiempo de espera tras los reintentos en el mismo modelo. Intenta nuevamente en unos momentos.';
+  }
+  return info.rawMessage || 'Error inesperado al consultar el modelo de IA.';
+}
+
+function clampRetries(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(5, Math.max(0, Math.round(value)));
+}
+
+export function computeExecutionPlanModels(runtime: {
+  model: string;
+  sameModelRetries: number;
+  fallbackEnabled: boolean;
+  fallbackModel: string;
+  fallbackRetries: number;
+}): string[] {
+  const cleanPrimary = (runtime.model || '').trim();
+  const primaryAttempts = 1 + clampRetries(runtime.sameModelRetries, 2);
+  const plan: string[] = [];
+
+  for (let i = 0; i < primaryAttempts; i++) {
+    plan.push(cleanPrimary);
+  }
+
+  const cleanFallback = (runtime.fallbackModel || '').trim();
+  if (runtime.fallbackEnabled && cleanFallback && cleanFallback !== cleanPrimary) {
+    const fallbackAttempts = 1 + clampRetries(runtime.fallbackRetries, 1);
+    for (let i = 0; i < fallbackAttempts; i++) {
+      plan.push(cleanFallback);
+    }
+  }
+
+  return plan;
 }
 
 function isPrivateOrBlockedIp(ip: string): boolean {
@@ -156,11 +338,18 @@ export interface ResolvedAiRuntime {
   geminiKey: string;
   openAiKey: string;
   openAiBaseUrl: string;
+  sameModelRetries: number;
+  fallbackEnabled: boolean;
+  fallbackModel: string;
+  fallbackRetries: number;
 }
 
 export async function resolveUserAiRuntime(uid: string): Promise<ResolvedAiRuntime> {
   const { config, geminiKey, openAiKey } = await getDecryptedUserSecrets(uid);
   const provider: AiProviderKind = config.aiProvider || 'gemini';
+  const sameModelRetries = clampRetries(config.aiSameModelRetries, 2);
+  const fallbackEnabled = Boolean(config.aiFallbackEnabled);
+  const fallbackRetries = clampRetries(config.aiFallbackRetries, 1);
 
   if (provider === 'openai-compatible') {
     if (!openAiKey) {
@@ -181,6 +370,10 @@ export async function resolveUserAiRuntime(uid: string): Promise<ResolvedAiRunti
       geminiKey,
       openAiKey,
       openAiBaseUrl: baseUrl,
+      sameModelRetries,
+      fallbackEnabled,
+      fallbackModel: (config.aiFallbackModel || '').trim(),
+      fallbackRetries,
     };
   }
 
@@ -191,6 +384,10 @@ export async function resolveUserAiRuntime(uid: string): Promise<ResolvedAiRunti
     geminiKey: resolvedGeminiKey,
     openAiKey,
     openAiBaseUrl: config.openAiBaseUrl || '',
+    sameModelRetries,
+    fallbackEnabled,
+    fallbackModel: (config.aiFallbackModel || 'gemini-3.5-flash-lite').trim(),
+    fallbackRetries,
   };
 }
 
@@ -202,6 +399,9 @@ export async function generateStructuredJson<T>(params: {
   pdfInlineBase64?: string;
   inlineMedia?: { mimeType: string; data: string };
   jsonShapeHint?: string;
+  thinkingDepth?: 'low' | 'medium';
+  attemptTimeoutMs?: number;
+  onProgress?: (event: AiProgressEvent) => void | Promise<void>;
 }): Promise<{ data: T; model: string; provider: AiProviderKind }> {
   const runtime = await resolveUserAiRuntime(params.uid);
   const inlineMedia =
@@ -209,6 +409,8 @@ export async function generateStructuredJson<T>(params: {
     (params.pdfInlineBase64
       ? { mimeType: 'application/pdf', data: params.pdfInlineBase64 }
       : undefined);
+
+  const timeoutMs = params.attemptTimeoutMs ?? 90_000;
 
   if (runtime.provider === 'gemini') {
     const ai = createGeminiClient(runtime.geminiKey);
@@ -226,25 +428,106 @@ export async function generateStructuredJson<T>(params: {
         }
       : params.prompt;
 
-    const response = await ai.models.generateContent({
-      model: runtime.model,
-      contents,
-      config: {
-        ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
-        responseMimeType: 'application/json',
-        responseSchema: params.geminiSchema,
-      },
-    });
+    const plan = computeExecutionPlanModels(runtime);
+    const usedFallback = plan.some((m) => m !== runtime.model);
 
-    const parsed = JSON.parse(extractJsonObjectString(response.text || '{}')) as T;
-    return {
-      data: parsed,
-      model: runtime.model,
-      provider: 'gemini',
-    };
+    let lastError: unknown;
+
+    for (let idx = 0; idx < plan.length; idx++) {
+      const modelName = plan[idx];
+      const attemptNum = idx + 1;
+      const isFallback = modelName !== runtime.model;
+
+      await params.onProgress?.({
+        attempt: attemptNum,
+        maxAttempts: plan.length,
+        model: modelName,
+        provider: 'gemini',
+        stage: isFallback
+          ? `Modelo principal saturado; reintentando con respaldo ${modelName} (intento ${attemptNum}/${plan.length})...`
+          : attemptNum > 1
+            ? `Reintentando con ${modelName} (intento ${attemptNum}/${plan.length})...`
+            : `Consultando ${modelName}...`,
+      });
+
+      const useThinkingConfig =
+        params.thinkingDepth && modelName !== 'gemini-3.5-flash-lite';
+      const thinkingLevelValue =
+        params.thinkingDepth === 'low' ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM;
+
+      const runAttempt = async (allowThinking: boolean) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+          controller.abort(new DOMException('Tiempo de espera agotado.', 'AbortError'));
+        }, timeoutMs);
+
+        try {
+          return await ai.models.generateContent({
+            model: modelName,
+            contents,
+            config: {
+              ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+              ...(allowThinking && useThinkingConfig
+                ? { thinkingConfig: { thinkingLevel: thinkingLevelValue } }
+                : {}),
+              responseMimeType: 'application/json',
+              responseSchema: params.geminiSchema,
+              abortSignal: controller.signal,
+            },
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      try {
+        let response;
+        try {
+          response = await runAttempt(true);
+        } catch (firstErr) {
+          const parsedFirst = parseAiError(firstErr);
+          // If thinkingConfig isn't accepted by a model/version, retry cleanly without it
+          if (useThinkingConfig && parsedFirst.isInvalidArg) {
+            response = await runAttempt(false);
+          } else {
+            throw firstErr;
+          }
+        }
+
+        const parsed = JSON.parse(extractJsonObjectString(response.text || '{}')) as T;
+        return {
+          data: parsed,
+          model: modelName,
+          provider: 'gemini',
+        };
+      } catch (err) {
+        lastError = err;
+        const parsedErr = parseAiError(err);
+        if (parsedErr.isAuthError || !parsedErr.isTransient) {
+          // If 404/NOT_FOUND on a specific model and user enabled a different fallback model, allow moving to it
+          const isModelNotFound =
+            parsedErr.status === 404 ||
+            parsedErr.rawMessage.toLowerCase().includes('not found');
+          const hasDifferentModelAhead = plan.slice(idx + 1).some((m) => m !== modelName);
+          if (!isModelNotFound || !hasDifferentModelAhead) {
+            throw new AiFriendlyError(formatFriendlyAiError(err, { usedFallback }));
+          }
+        }
+
+        if (idx < plan.length - 1) {
+          const nextModel = plan[idx + 1];
+          const switchingModel = nextModel !== modelName;
+          const baseDelay = switchingModel ? 1200 : 2500 * Math.pow(1.5, Math.min(idx, 3));
+          const jitter = Math.floor(Math.random() * 600);
+          await sleep(baseDelay + jitter);
+        }
+      }
+    }
+
+    throw new AiFriendlyError(formatFriendlyAiError(lastError, { usedFallback }));
   }
 
-  // OpenAI-compatible path
+  // OpenAI-compatible path with retry + timeout
   type OpenAiUserContent =
     | string
     | Array<
@@ -277,47 +560,102 @@ export async function generateStructuredJson<T>(params: {
   }
 
   const endpoint = `${runtime.openAiBaseUrl}/chat/completions`;
-  const callOpenAi = async (withResponseFormat: boolean) => {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${runtime.openAiKey}`,
-      },
-      body: JSON.stringify({
-        model: runtime.model,
-        messages,
-        temperature: 0.2,
-        ...(withResponseFormat ? { response_format: { type: 'json_object' } } : {}),
-      }),
+  const callOpenAi = async (withResponseFormat: boolean, modelName: string) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException('Tiempo de espera agotado.', 'AbortError'));
+    }, timeoutMs);
+
+    try {
+      return await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${runtime.openAiKey}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: modelName,
+          messages,
+          temperature: 0.2,
+          ...(withResponseFormat ? { response_format: { type: 'json_object' } } : {}),
+        }),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const openAiPlan = computeExecutionPlanModels(runtime);
+  const usedOpenAiFallback = openAiPlan.some((m) => m !== runtime.model);
+  let lastOpenAiError: unknown;
+
+  for (let idx = 0; idx < openAiPlan.length; idx++) {
+    const modelName = openAiPlan[idx];
+    const attempt = idx + 1;
+    const isFallback = modelName !== runtime.model;
+
+    await params.onProgress?.({
+      attempt,
+      maxAttempts: openAiPlan.length,
+      model: modelName,
+      provider: 'openai-compatible',
+      stage: isFallback
+        ? `Modelo principal saturado; reintentando con respaldo ${modelName} (intento ${attempt}/${openAiPlan.length})...`
+        : attempt > 1
+          ? `Reintentando con ${modelName} (intento ${attempt}/${openAiPlan.length})...`
+          : `Consultando ${modelName}...`,
     });
-    return res;
-  };
 
-  let response = await callOpenAi(true);
-  if (response.status === 400) {
-    // Some OpenAI-compatible hosts reject response_format
-    response = await callOpenAi(false);
+    try {
+      let response = await callOpenAi(true, modelName);
+      if (response.status === 400) {
+        // Some OpenAI-compatible hosts reject response_format
+        response = await callOpenAi(false, modelName);
+      }
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        const err = new Error(
+          `El proveedor OpenAI-compatible respondió ${response.status}: ${errText.slice(0, 260) || response.statusText}`
+        ) as Error & { status?: number };
+        err.status = response.status;
+        throw err;
+      }
+
+      const jsonBody = (await response.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = jsonBody.choices?.[0]?.message?.content || '{}';
+      const parsed = JSON.parse(extractJsonObjectString(content)) as T;
+
+      return {
+        data: parsed,
+        model: modelName,
+        provider: 'openai-compatible',
+      };
+    } catch (err) {
+      lastOpenAiError = err;
+      const parsedErr = parseAiError(err);
+      const isModelNotFound =
+        parsedErr.status === 404 || parsedErr.rawMessage.toLowerCase().includes('not found');
+      const hasDifferentModelAhead = openAiPlan.slice(idx + 1).some((m) => m !== modelName);
+
+      if (parsedErr.isAuthError || (!parsedErr.isTransient && !(isModelNotFound && hasDifferentModelAhead))) {
+        throw new AiFriendlyError(formatFriendlyAiError(err, { usedFallback: usedOpenAiFallback }));
+      }
+      if (idx < openAiPlan.length - 1) {
+        const nextModel = openAiPlan[idx + 1];
+        const switchingModel = nextModel !== modelName;
+        const baseDelay = switchingModel ? 1200 : 2000 * Math.pow(1.4, Math.min(idx, 3));
+        await sleep(baseDelay + Math.floor(Math.random() * 600));
+      }
+    }
   }
 
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(
-      `El proveedor OpenAI-compatible respondió ${response.status}: ${errText.slice(0, 260) || response.statusText}`
-    );
-  }
-
-  const jsonBody = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const content = jsonBody.choices?.[0]?.message?.content || '{}';
-  const parsed = JSON.parse(extractJsonObjectString(content)) as T;
-
-  return {
-    data: parsed,
-    model: runtime.model,
-    provider: 'openai-compatible',
-  };
+  throw new AiFriendlyError(
+    formatFriendlyAiError(lastOpenAiError, { usedFallback: usedOpenAiFallback })
+  );
 }
 
 function normalizeAudioMimeType(filePathOrMime: string): string {
@@ -441,7 +779,7 @@ export async function transcribeAudioWithUserProvider(params: {
     return { transcript, model, provider: 'openai-compatible' };
   }
 
-  // Default: Gemini STT
+  // Default: Gemini STT honoring user retry & optional fallback preferences
   const resolvedGeminiKey = resolveGeminiKeyWithPolicy(geminiKey);
   const resolvedMime = normalizeAudioMimeType(params.mimeType || params.filename || 'audio/mp3');
   const base64Data = params.audioBuffer.toString('base64');
@@ -459,35 +797,52 @@ export async function transcribeAudioWithUserProvider(params: {
       ? config.sttModel
       : 'gemini-3.5-transcribe';
 
-  let usedModel = preferredSttModel;
-  let transcript = '';
+  const sttPlan = computeExecutionPlanModels({
+    model: preferredSttModel,
+    sameModelRetries: clampRetries(config.aiSameModelRetries, 2),
+    fallbackEnabled: Boolean(config.aiFallbackEnabled),
+    fallbackModel:
+      config.aiFallbackModel && config.aiFallbackModel.startsWith('gemini')
+        ? config.aiFallbackModel
+        : 'gemini-3.5-flash-lite',
+    fallbackRetries: clampRetries(config.aiFallbackRetries, 1),
+  });
+  const usedSttFallback = sttPlan.some((m) => m !== preferredSttModel);
 
-  try {
-    const transcribeAi = createGeminiClient(resolvedGeminiKey, 'v1beta');
-    const response = await transcribeAi.models.generateContent({
-      model: preferredSttModel,
-      contents: { parts: [audioPart, { text: prompt }] },
-    });
-    transcript = response.text?.trim() || '';
-  } catch (primaryErr) {
-    const errMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-    const isNotFound =
-      errMsg.includes('404') || errMsg.includes('NOT_FOUND') || errMsg.includes('not found');
-    if (!isNotFound) {
-      throw primaryErr;
+  let lastSttErr: unknown;
+  for (let idx = 0; idx < sttPlan.length; idx++) {
+    const candidateModel = sttPlan[idx];
+    const isTranscribeModel = candidateModel === 'gemini-3.5-transcribe';
+    const client = createGeminiClient(
+      resolvedGeminiKey,
+      isTranscribeModel ? 'v1beta' : undefined
+    );
+
+    try {
+      const response = await client.models.generateContent({
+        model: candidateModel,
+        contents: { parts: [audioPart, { text: prompt }] },
+      });
+      const transcript = response.text?.trim() || '';
+      if (!transcript) {
+        throw new Error('La transcripción no devolvió texto.');
+      }
+      return { transcript, model: candidateModel, provider: 'gemini' };
+    } catch (err) {
+      lastSttErr = err;
+      const parsed = parseAiError(err);
+      const isNotFound =
+        parsed.status === 404 || parsed.rawMessage.toLowerCase().includes('not found');
+      const hasDifferentModelAhead = sttPlan.slice(idx + 1).some((m) => m !== candidateModel);
+
+      if (parsed.isAuthError || (!parsed.isTransient && !(isNotFound && hasDifferentModelAhead))) {
+        throw new AiFriendlyError(formatFriendlyAiError(err, { usedFallback: usedSttFallback }));
+      }
+      if (idx < sttPlan.length - 1) {
+        await sleep(1800);
+      }
     }
-    usedModel = config.geminiModel || 'gemini-4-hydrogen';
-    const fallbackAi = createGeminiClient(resolvedGeminiKey);
-    const fallbackResp = await fallbackAi.models.generateContent({
-      model: usedModel,
-      contents: { parts: [audioPart, { text: prompt }] },
-    });
-    transcript = fallbackResp.text?.trim() || '';
   }
 
-  if (!transcript) {
-    throw new Error('La transcripción no devolvió texto.');
-  }
-
-  return { transcript, model: usedModel, provider: 'gemini' };
+  throw new AiFriendlyError(formatFriendlyAiError(lastSttErr, { usedFallback: usedSttFallback }));
 }

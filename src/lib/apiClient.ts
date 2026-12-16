@@ -4,6 +4,7 @@ import type {
   CompletionStatus,
   MoodleChangeEvent,
   MoodleSnapshotPayload,
+  ReportJobSummary,
   StoredChatRecord,
   StoredPdfRecord,
   VoiceNoteItem,
@@ -38,6 +39,10 @@ export interface PublicUserConfigSummary {
   geminiModel: string;
   openAiBaseUrl: string;
   openAiModel: string;
+  aiSameModelRetries: number;
+  aiFallbackEnabled: boolean;
+  aiFallbackModel: string;
+  aiFallbackRetries: number;
   sttProvider: SttProviderKind;
   sttModel: string;
   hasGeminiKey: boolean;
@@ -71,6 +76,7 @@ export interface WorkspaceHydrationResponse {
   completionMap: Record<string, CompletionStatus>;
   pendingRegeneration: boolean;
   moodle?: MoodleSnapshotPayload;
+  activeReportJob?: ReportJobSummary | null;
 }
 
 export interface UpdateAiSettingsPayload {
@@ -78,6 +84,10 @@ export interface UpdateAiSettingsPayload {
   geminiModel?: string;
   openAiBaseUrl?: string;
   openAiModel?: string;
+  aiSameModelRetries?: number;
+  aiFallbackEnabled?: boolean;
+  aiFallbackModel?: string;
+  aiFallbackRetries?: number;
   sttProvider?: SttProviderKind;
   sttModel?: string;
   geminiApiKey?: string;
@@ -104,6 +114,69 @@ export async function authorizedFetch(
     ...init,
     headers,
   });
+}
+
+export function isTransientNetworkError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  const name = err instanceof Error ? err.name : '';
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    name === 'TypeError' ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network error') ||
+    msg.includes('load failed') ||
+    msg.includes('err_network') ||
+    msg.includes('the internet connection appears to be offline')
+  );
+}
+
+export async function startReportRegenerationJob(payload: {
+  chats: Array<Record<string, unknown>>;
+  audios: Array<Record<string, unknown>>;
+  pdfs: Array<Record<string, unknown>>;
+  currentCourses: Array<Record<string, unknown>>;
+  referenceDate: string;
+}): Promise<{ job: ReportJobSummary; alreadyRunning: boolean }> {
+  const res = await authorizedFetch('/api/regenerate-report/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    job?: ReportJobSummary;
+    alreadyRunning?: boolean;
+    error?: string;
+  };
+  if (!res.ok || !data.job) {
+    throw new Error(data.error || 'No se pudo iniciar la regeneración del reporte.');
+  }
+  return { job: data.job, alreadyRunning: Boolean(data.alreadyRunning) };
+}
+
+export async function fetchReportJobStatus(jobId?: string): Promise<{
+  job: ReportJobSummary | null;
+  reportState?: AcademicReportState;
+  pendingRegeneration?: boolean;
+}> {
+  const qs = jobId ? `?jobId=${encodeURIComponent(jobId)}` : '';
+  const res = await authorizedFetch(`/api/regenerate-report/status${qs}`);
+  const data = (await res.json()) as {
+    job?: ReportJobSummary | null;
+    reportState?: AcademicReportState;
+    pendingRegeneration?: boolean;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'No se pudo consultar el progreso del reporte.');
+  }
+  return {
+    job: data.job ?? null,
+    reportState: data.reportState,
+    pendingRegeneration: data.pendingRegeneration,
+  };
 }
 
 export async function pingHealth(): Promise<ServerHealthStatus> {

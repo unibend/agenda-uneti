@@ -6,6 +6,7 @@ import {
   CompletionStatus,
   DatabaseBackupPayload,
   MoodleSnapshotPayload,
+  ReportJobSummary,
   StoredChatRecord,
   StoredPdfRecord,
   VoiceNoteItem,
@@ -33,6 +34,8 @@ export interface HydratedDatabase {
   pendingRegeneration: boolean;
   moodleSnapshot?: MoodleSnapshotPayload | null;
   userConfig?: PublicUserConfigSummary | null;
+  activeReportJob?: ReportJobSummary | null;
+  queuedReportRegeneration?: boolean;
 }
 
 function resolveDbName(userId?: string): string {
@@ -159,6 +162,8 @@ export async function initializeAndHydrateDatabase(userId?: string): Promise<Hyd
     await setMetaValue('pendingRegeneration', false, userId);
     await setMetaValue('moodleSnapshot', null, userId);
     await setMetaValue('userConfig', null, userId);
+    await setMetaValue('activeReportJob', null, userId);
+    await setMetaValue('queuedReportRegeneration', false, userId);
     await setMetaValue('initialized_v2_blank', true, userId);
 
     return {
@@ -171,6 +176,8 @@ export async function initializeAndHydrateDatabase(userId?: string): Promise<Hyd
       pendingRegeneration: false,
       moodleSnapshot: null,
       userConfig: null,
+      activeReportJob: null,
+      queuedReportRegeneration: false,
     };
   }
 
@@ -184,6 +191,8 @@ export async function initializeAndHydrateDatabase(userId?: string): Promise<Hyd
     pendingRegeneration,
     moodleSnapshot,
     userConfig,
+    activeReportJob,
+    queuedReportRegeneration,
   ] = await Promise.all([
     getAllFromStore<StoredChatRecord>(db, STORES.chats),
     getAllFromStore<VoiceNoteItem>(db, STORES.audios),
@@ -194,6 +203,8 @@ export async function initializeAndHydrateDatabase(userId?: string): Promise<Hyd
     getMetaValue<boolean>(db, 'pendingRegeneration'),
     getMetaValue<MoodleSnapshotPayload | null>(db, 'moodleSnapshot'),
     getMetaValue<PublicUserConfigSummary | null>(db, 'userConfig'),
+    getMetaValue<ReportJobSummary | null>(db, 'activeReportJob'),
+    getMetaValue<boolean>(db, 'queuedReportRegeneration'),
   ]);
 
   threads.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -208,6 +219,8 @@ export async function initializeAndHydrateDatabase(userId?: string): Promise<Hyd
     pendingRegeneration: Boolean(pendingRegeneration),
     moodleSnapshot: moodleSnapshot || null,
     userConfig: userConfig || null,
+    activeReportJob: activeReportJob || null,
+    queuedReportRegeneration: Boolean(queuedReportRegeneration),
   };
 }
 
@@ -228,6 +241,9 @@ export async function syncLocalCacheFromRemote(
   }
   if (data.userConfig !== undefined) {
     await setMetaValue('userConfig', data.userConfig, userId);
+  }
+  if (data.activeReportJob !== undefined) {
+    await setMetaValue('activeReportJob', data.activeReportJob, userId);
   }
   await setMetaValue('initialized_v2_blank', true, userId);
 }

@@ -319,3 +319,22 @@ export interface DatabaseBackupPayload {
   chatThreads: AskChatThread[];
   pendingRegeneration: boolean;
 }
+
+export type ReportJobStatus = 'queued' | 'running' | 'completed' | 'failed';
+
+export interface ReportJobSummary {
+  jobId: string;
+  status: ReportJobStatus;
+  stage: string;
+  attempt: number;
+  maxAttempts: number;
+  activeModel?: string;
+  provider?: 'gemini' | 'openai-compatible';
+  referenceDate: string;
+  error?: string;
+  startedAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  resultVersion?: number;
+}
+

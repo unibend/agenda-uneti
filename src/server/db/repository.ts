@@ -10,6 +10,7 @@ import type {
   MoodleRawApiDump,
   MoodleSnapshotPayload,
   MoodleUpcomingEvent,
+  ReportJobSummary,
   StoredChatRecord,
   StoredPdfRecord,
   VoiceNoteItem,
@@ -43,6 +44,10 @@ export interface UserConfigDocument {
   geminiModel: string;
   openAiBaseUrl: string;
   openAiModel: string;
+  aiSameModelRetries: number;
+  aiFallbackEnabled: boolean;
+  aiFallbackModel: string;
+  aiFallbackRetries: number;
   sttProvider: SttProviderKind;
   sttModel: string;
   encryptedKeys: {
@@ -66,6 +71,10 @@ export interface PublicUserConfigSummary {
   geminiModel: string;
   openAiBaseUrl: string;
   openAiModel: string;
+  aiSameModelRetries: number;
+  aiFallbackEnabled: boolean;
+  aiFallbackModel: string;
+  aiFallbackRetries: number;
   sttProvider: SttProviderKind;
   sttModel: string;
   hasGeminiKey: boolean;
@@ -99,6 +108,7 @@ export interface WorkspaceHydrationPayload {
   completionMap: Record<string, CompletionStatus>;
   pendingRegeneration: boolean;
   moodle: MoodleSnapshotPayload;
+  activeReportJob?: ReportJobSummary | null;
 }
 
 export interface MoodleSnapshotDocument {
@@ -146,6 +156,11 @@ export function assertCleanUid(uid: string): string {
   return clean;
 }
 
+function clampRetryCount(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(5, Math.max(0, Math.round(value)));
+}
+
 function createDefaultUserConfig(uid: string, email = ''): UserConfigDocument {
   const now = new Date().toISOString();
   return {
@@ -155,6 +170,10 @@ function createDefaultUserConfig(uid: string, email = ''): UserConfigDocument {
     geminiModel: 'gemini-4-hydrogen',
     openAiBaseUrl: '',
     openAiModel: '',
+    aiSameModelRetries: 2,
+    aiFallbackEnabled: false,
+    aiFallbackModel: 'gemini-3.5-flash-lite',
+    aiFallbackRetries: 1,
     sttProvider: 'gemini',
     sttModel: 'gemini-3.5-transcribe',
     encryptedKeys: {
@@ -184,6 +203,13 @@ export function buildPublicConfigSummary(doc: UserConfigDocument): PublicUserCon
     geminiModel: doc.geminiModel || 'gemini-4-hydrogen',
     openAiBaseUrl: doc.openAiBaseUrl || '',
     openAiModel: doc.openAiModel || '',
+    aiSameModelRetries: clampRetryCount(doc.aiSameModelRetries, 2),
+    aiFallbackEnabled: typeof doc.aiFallbackEnabled === 'boolean' ? doc.aiFallbackEnabled : false,
+    aiFallbackModel:
+      typeof doc.aiFallbackModel === 'string' && doc.aiFallbackModel.trim()
+        ? doc.aiFallbackModel.trim()
+        : 'gemini-3.5-flash-lite',
+    aiFallbackRetries: clampRetryCount(doc.aiFallbackRetries, 1),
     sttProvider: doc.sttProvider || 'gemini',
     sttModel: doc.sttModel || 'gemini-3.5-transcribe',
     hasGeminiKey: Boolean(doc.encryptedKeys?.gemini),
@@ -299,6 +325,10 @@ export interface UpdateAiSettingsInput {
   geminiModel?: string;
   openAiBaseUrl?: string;
   openAiModel?: string;
+  aiSameModelRetries?: number;
+  aiFallbackEnabled?: boolean;
+  aiFallbackModel?: string;
+  aiFallbackRetries?: number;
   sttProvider?: SttProviderKind;
   sttModel?: string;
   geminiApiKey?: string;
@@ -384,6 +414,28 @@ export async function updateUserAiConfig(
       ? input.sttModel.trim().slice(0, 120)
       : current.sttModel;
 
+  const aiSameModelRetries =
+    input.aiSameModelRetries !== undefined
+      ? clampRetryCount(input.aiSameModelRetries, 2)
+      : clampRetryCount(current.aiSameModelRetries, 2);
+
+  const aiFallbackEnabled =
+    typeof input.aiFallbackEnabled === 'boolean'
+      ? input.aiFallbackEnabled
+      : Boolean(current.aiFallbackEnabled);
+
+  const aiFallbackModel =
+    typeof input.aiFallbackModel === 'string'
+      ? input.aiFallbackModel.trim().slice(0, 120)
+      : typeof current.aiFallbackModel === 'string' && current.aiFallbackModel.trim()
+        ? current.aiFallbackModel.trim()
+        : 'gemini-3.5-flash-lite';
+
+  const aiFallbackRetries =
+    input.aiFallbackRetries !== undefined
+      ? clampRetryCount(input.aiFallbackRetries, 1)
+      : clampRetryCount(current.aiFallbackRetries, 1);
+
   const nextEncryptedKeys = {
     gemini: input.clearGeminiKey
       ? ''
@@ -411,6 +463,10 @@ export async function updateUserAiConfig(
         geminiModel,
         openAiBaseUrl,
         openAiModel,
+        aiSameModelRetries,
+        aiFallbackEnabled,
+        aiFallbackModel,
+        aiFallbackRetries,
         sttProvider,
         sttModel,
         encryptedKeys: nextEncryptedKeys,
@@ -425,6 +481,10 @@ export async function updateUserAiConfig(
     geminiModel,
     openAiBaseUrl,
     openAiModel,
+    aiSameModelRetries,
+    aiFallbackEnabled,
+    aiFallbackModel,
+    aiFallbackRetries,
     sttProvider,
     sttModel,
     encryptedKeys: nextEncryptedKeys,
@@ -747,6 +807,47 @@ export async function saveUserReportState(
   );
 }
 
+export async function upsertReportJob(rawUid: string, job: ReportJobSummary): Promise<void> {
+  const uid = assertCleanUid(rawUid);
+  const db = requireDb();
+  await db.collection<ReportJobSummary & { userId: string }>('report_jobs').updateOne(
+    { jobId: job.jobId, userId: uid },
+    { $set: { ...job, userId: uid } },
+    { upsert: true }
+  );
+}
+
+export async function getLatestReportJobForUser(
+  rawUid: string,
+  jobId?: string
+): Promise<ReportJobSummary | null> {
+  const uid = assertCleanUid(rawUid);
+  const db = requireDb();
+  const filter = jobId ? { userId: uid, jobId } : { userId: uid };
+  const doc = await db
+    .collection<ReportJobSummary & { userId: string }>('report_jobs')
+    .findOne(filter, { sort: { updatedAt: -1 }, projection: { _id: 0, userId: 0 } });
+  return (doc as ReportJobSummary | null) || null;
+}
+
+export async function failStaleReportJobsOnStartup(): Promise<void> {
+  const db = requireDb();
+  const now = new Date().toISOString();
+  await db.collection<ReportJobSummary & { userId: string }>('report_jobs').updateMany(
+    { status: { $in: ['queued', 'running'] } },
+    {
+      $set: {
+        status: 'failed',
+        stage: 'Interrumpido por reinicio del servidor',
+        error:
+          'El servidor se reinició mientras se generaba el reporte. Pulsa Regenerar Reporte para intentarlo de nuevo.',
+        updatedAt: now,
+        completedAt: now,
+      },
+    }
+  );
+}
+
 export async function upsertUserChat(
   rawUid: string,
   chat: StoredChatRecord,
@@ -1002,6 +1103,7 @@ export async function hydrateUserWorkspace(
     ]);
 
   const moodle = await getMoodleStatusPayload(uid, configDoc);
+  const activeReportJob = await getLatestReportJobForUser(uid).catch(() => null);
   const audios = (rawAudios as VoiceNoteItem[]).map((a) => attachSignedMediaToAudio(uid, a));
   const pdfs = (rawPdfs as StoredPdfRecord[]).map((p) => attachSignedMediaToPdf(uid, p));
 
@@ -1020,6 +1122,7 @@ export async function hydrateUserWorkspace(
     completionMap: completionDoc?.completionMap || {},
     pendingRegeneration: Boolean(reportDoc?.pendingRegeneration),
     moodle,
+    activeReportJob,
   };
 }
 
@@ -1047,6 +1150,7 @@ export async function deleteAllUserMediaAndCorpus(rawUid: string): Promise<numbe
     db.collection('pdfs').deleteMany({ userId: uid }),
     db.collection('threads').deleteMany({ userId: uid }),
     db.collection('reports').deleteMany({ userId: uid }),
+    db.collection('report_jobs').deleteMany({ userId: uid }),
     db.collection('completion_maps').deleteMany({ userId: uid }),
   ]);
 

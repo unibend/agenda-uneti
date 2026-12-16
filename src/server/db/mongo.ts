@@ -34,6 +34,8 @@ async function ensureIndexes(db: Db): Promise<void> {
     db.collection('threads').createIndex({ userId: 1, id: 1 }, { unique: true }),
     db.collection('threads').createIndex({ userId: 1, updatedAt: -1 }),
     db.collection('reports').createIndex({ userId: 1 }, { unique: true }),
+    db.collection('report_jobs').createIndex({ userId: 1, updatedAt: -1 }),
+    db.collection('report_jobs').createIndex({ jobId: 1 }, { unique: true }),
     db.collection('completion_maps').createIndex({ userId: 1 }, { unique: true }),
     db.collection('moodle_snapshots').createIndex({ userId: 1 }, { unique: true }),
     db.collection('moodle_changes').createIndex({ userId: 1, detectedAt: -1 }),

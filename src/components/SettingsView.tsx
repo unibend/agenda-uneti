@@ -133,6 +133,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [openAiBaseUrl, setOpenAiBaseUrl] = useState('');
   const [openAiModel, setOpenAiModel] = useState('');
   const [openAiKey, setOpenAiKey] = useState('');
+  const [aiSameModelRetries, setAiSameModelRetries] = useState<number>(2);
+  const [aiFallbackEnabled, setAiFallbackEnabled] = useState<boolean>(false);
+  const [aiFallbackModel, setAiFallbackModel] = useState<string>('gemini-3.5-flash-lite');
+  const [aiFallbackRetries, setAiFallbackRetries] = useState<number>(1);
   const [sttProvider, setSttProvider] = useState<SttProviderKind>('gemini');
   const [sttModel, setSttModel] = useState('');
   const [groqKey, setGroqKey] = useState('');
@@ -205,6 +209,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setGeminiModel(config.geminiModel || 'gemini-4-hydrogen');
     setOpenAiBaseUrl(config.openAiBaseUrl || '');
     setOpenAiModel(config.openAiModel || '');
+    setAiSameModelRetries(
+      typeof config.aiSameModelRetries === 'number' ? config.aiSameModelRetries : 2
+    );
+    setAiFallbackEnabled(Boolean(config.aiFallbackEnabled));
+    setAiFallbackModel(config.aiFallbackModel || 'gemini-3.5-flash-lite');
+    setAiFallbackRetries(
+      typeof config.aiFallbackRetries === 'number' ? config.aiFallbackRetries : 1
+    );
     setSttProvider(config.sttProvider || 'gemini');
     setSttModel(
       config.sttModel || (config.sttProvider === 'groq' ? 'whisper-large-v3-turbo' : '')
@@ -248,6 +260,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         geminiModel,
         openAiBaseUrl: openAiBaseUrl.trim(),
         openAiModel: openAiModel.trim(),
+        aiSameModelRetries,
+        aiFallbackEnabled,
+        aiFallbackModel: aiFallbackModel.trim(),
+        aiFallbackRetries,
         sttProvider,
         sttModel:
           sttModel.trim() ||
@@ -570,7 +586,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <button
                       type="button"
-                      onClick={() => setAiProvider('gemini')}
+                      onClick={() => {
+                        setAiProvider('gemini');
+                        if (!GEMINI_MODEL_OPTIONS.some((m) => m.value === aiFallbackModel)) {
+                          setAiFallbackModel(
+                            geminiModel === 'gemini-3.5-flash-lite'
+                              ? 'gemini-4-hydrogen'
+                              : 'gemini-3.5-flash-lite'
+                          );
+                        }
+                      }}
                       className={`rounded-md border px-3 py-2 text-left transition-colors ${
                         aiProvider === 'gemini'
                           ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8] dark:border-blue-500 dark:bg-blue-950/40 dark:text-blue-300'
@@ -717,6 +742,117 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
                   )}
+
+                  {/* Retries & Optional Fallback Section */}
+                  <div className="space-y-3 border-t border-[#E2E8F0] pt-3 dark:border-slate-800">
+                    <div className="flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      <RefreshCw className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
+                      <span>Reintentos y modelo de respaldo (opcional)</span>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="block font-medium text-[#334155] dark:text-slate-300">
+                          Reintentos con el mismo modelo
+                        </label>
+                        <select
+                          value={aiSameModelRetries}
+                          onChange={(e) => setAiSameModelRetries(Number(e.target.value))}
+                          disabled={!dbConnected || savingAi}
+                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        >
+                          <option value={0}>0 reintentos (solo 1 intento)</option>
+                          <option value={1}>1 reintento (2 intentos en total)</option>
+                          <option value={2}>2 reintentos (3 intentos · Predeterminado)</option>
+                          <option value={3}>3 reintentos (4 intentos en total)</option>
+                          <option value={4}>4 reintentos (5 intentos en total)</option>
+                          <option value={5}>5 reintentos (6 intentos en total)</option>
+                        </select>
+                        <p className="mt-1 text-[11px] text-[#64748B] dark:text-slate-400">
+                          Ante errores 503/429 o cortes, reintenta usando únicamente tu modelo principal seleccionado.
+                        </p>
+                      </div>
+
+                      <div className="flex flex-col justify-center">
+                        <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3 dark:border-slate-700 dark:bg-slate-950">
+                          <input
+                            type="checkbox"
+                            checked={aiFallbackEnabled}
+                            onChange={(e) => setAiFallbackEnabled(e.target.checked)}
+                            disabled={!dbConnected || savingAi}
+                            className="mt-0.5 h-3.5 w-3.5 rounded border-[#CBD5E1] text-[#2563EB] focus:ring-[#2563EB]"
+                          />
+                          <div>
+                            <div className="font-medium text-[#0F172A] dark:text-slate-100">
+                              Usar modelo de respaldo si fallan los reintentos
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                              Desactivado por defecto. Actívalo solo si deseas cambiar a otro modelo cuando el principal siga saturado.
+                            </div>
+                          </div>
+                        </label>
+                      </div>
+                    </div>
+
+                    {aiFallbackEnabled && (
+                      <div className="grid grid-cols-1 gap-3 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3 sm:grid-cols-2 dark:border-slate-700 dark:bg-slate-950">
+                        <div>
+                          <label className="block font-medium text-[#334155] dark:text-slate-300">
+                            Modelo de respaldo
+                          </label>
+                          {aiProvider === 'gemini' ? (
+                            <select
+                              value={aiFallbackModel}
+                              onChange={(e) => setAiFallbackModel(e.target.value)}
+                              disabled={!dbConnected || savingAi}
+                              className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                            >
+                              {GEMINI_MODEL_OPTIONS.map((m) => (
+                                <option key={m.value} value={m.value}>
+                                  {m.value === geminiModel
+                                    ? `${m.value} (igual al principal)`
+                                    : m.label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              value={aiFallbackModel}
+                              onChange={(e) => setAiFallbackModel(e.target.value)}
+                              disabled={!dbConnected || savingAi}
+                              placeholder="Modelo secundario del mismo endpoint"
+                              className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-500"
+                            />
+                          )}
+                          {aiProvider === 'gemini' && aiFallbackModel === geminiModel && (
+                            <p className="mt-1 text-[11px] text-[#D97706] dark:text-amber-400">
+                              El respaldo coincide con el modelo principal; elige otro distinto para que cambie de modelo al fallar.
+                            </p>
+                          )}
+                        </div>
+
+                        <div>
+                          <label className="block font-medium text-[#334155] dark:text-slate-300">
+                            Reintentos con el modelo de respaldo
+                          </label>
+                          <select
+                            value={aiFallbackRetries}
+                            onChange={(e) => setAiFallbackRetries(Number(e.target.value))}
+                            disabled={!dbConnected || savingAi}
+                            className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                          >
+                            <option value={0}>0 reintentos (1 intento con respaldo)</option>
+                            <option value={1}>1 reintento (2 intentos · Predeterminado)</option>
+                            <option value={2}>2 reintentos (3 intentos con respaldo)</option>
+                            <option value={3}>3 reintentos (4 intentos con respaldo)</option>
+                            <option value={4}>4 reintentos (5 intentos con respaldo)</option>
+                            <option value={5}>5 reintentos (6 intentos con respaldo)</option>
+                          </select>
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
                   {/* STT Section */}
                   <div className="space-y-3 border-t border-[#E2E8F0] pt-3 dark:border-slate-800">

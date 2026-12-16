@@ -200,7 +200,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             ) : (
               <RefreshCw className="h-3.5 w-3.5" />
             )}
-            <span>{regenerating ? 'Regenerando con Gemini...' : 'Regenerar Reporte'}</span>
+            <span>{regenerating ? 'Regenerando en 2.º plano...' : 'Regenerar Reporte'}</span>
           </button>
 
           <button

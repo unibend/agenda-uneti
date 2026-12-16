@@ -15,7 +15,6 @@ import type {
   StoredPdfRecord,
   VoiceNoteItem,
 } from './src/types/academic.ts';
-import { createEmptyReportState } from './src/data/academicReportData.ts';
 import {
   formatCanonicalMessages,
   normalizeTelegramExport,
@@ -45,6 +44,7 @@ import {
   deleteUserChat,
   deleteUserPdf,
   deleteUserThread,
+  failStaleReportJobsOnStartup,
   findGridFsFileForUser,
   getMoodleStatusPayload,
   hydrateUserWorkspace,
@@ -52,7 +52,6 @@ import {
   loadUserCorpusForAi,
   saveMoodleConnection,
   saveUserCompletionMap,
-  saveUserReportState,
   updateUserAiConfig,
   updateUserPreferences,
   upsertUserAudio,
@@ -62,6 +61,12 @@ import {
   type UpdateAiSettingsInput,
   type UserPreferences,
 } from './src/server/db/repository.ts';
+import {
+  getReportJobStatus,
+  runReportGenerationSync,
+  startBackgroundReportJob,
+  type RegenerateReportInputBody,
+} from './src/server/reports/reportJobService.ts';
 import {
   isFirebaseServerConfigured,
   requireFirebaseAuth,
@@ -139,8 +144,12 @@ function handleServerError(res: express.Response, error: unknown, fallbackMessag
   if (error instanceof MoodleNetworkError) {
     return res.status(502).json({ error: error.message });
   }
+  const statusCode =
+    error && typeof error === 'object' && typeof (error as { statusCode?: number }).statusCode === 'number'
+      ? (error as { statusCode: number }).statusCode
+      : 500;
   const message = error instanceof Error ? error.message : fallbackMessage;
-  return res.status(500).json({ error: message });
+  return res.status(statusCode).json({ error: message });
 }
 
 function sanitizeFilenameForHeader(name: string): string {
@@ -148,7 +157,10 @@ function sanitizeFilenameForHeader(name: string): string {
 }
 
 async function startServer() {
-  await initMongo();
+  const mongoOk = await initMongo();
+  if (mongoOk) {
+    await failStaleReportJobsOnStartup().catch(() => undefined);
+  }
 
   const app = express();
   app.set('trust proxy', 1);
@@ -982,340 +994,41 @@ async function startServer() {
     }
   });
 
+  app.post('/api/regenerate-report/start', requireFirebaseAuth, async (req, res) => {
+    try {
+      const uid = req.authUser!.uid;
+      const body = (req.body || {}) as RegenerateReportInputBody;
+      const started = await startBackgroundReportJob({ uid, body });
+      return res.status(202).json(started);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'No se pudo iniciar la generación del reporte.';
+      console.error('Start background report error:', message);
+      return handleServerError(res, error, 'No se pudo iniciar la generación del reporte.');
+    }
+  });
+
+  app.get('/api/regenerate-report/status', requireFirebaseAuth, async (req, res) => {
+    try {
+      const uid = req.authUser!.uid;
+      const jobId = typeof req.query.jobId === 'string' ? req.query.jobId.trim() : undefined;
+      const status = await getReportJobStatus(uid, jobId);
+      return res.json(status);
+    } catch (error) {
+      return handleServerError(res, error, 'No se pudo consultar el estado del reporte.');
+    }
+  });
+
   app.post('/api/regenerate-report', requireFirebaseAuth, async (req, res) => {
     try {
       const uid = req.authUser!.uid;
-      const body = (req.body || {}) as {
-        chats?: StoredChatRecord[];
-        audios?: VoiceNoteItem[];
-        pdfs?: StoredPdfRecord[];
-        currentCourses?: Array<Record<string, unknown>>;
-        referenceDate?: string;
-      };
-
-      const dbData = isDbConnected() ? await loadUserCorpusForAi(uid) : null;
-      const chats =
-        dbData && dbData.chats.length > 0 ? dbData.chats : body.chats || [];
-      const audios =
-        dbData && dbData.audios.length > 0 ? dbData.audios : body.audios || [];
-      const pdfs =
-        dbData && dbData.pdfs.length > 0 ? dbData.pdfs : body.pdfs || [];
-      const moodle = dbData?.moodle;
-      const hasMoodle = Boolean(
-        moodle &&
-          (moodle.courses.length > 0 || moodle.events.length > 0 || moodle.grades.length > 0)
-      );
-
-      if (chats.length === 0 && audios.length === 0 && pdfs.length === 0 && !hasMoodle) {
-        return res.status(400).json({
-          error:
-            'Agrega al menos un chat, audio, PDF o sincroniza UNETI Moodle antes de regenerar el reporte.',
-        });
-      }
-
-      const referenceDate = body.referenceDate || new Date().toISOString().slice(0, 10);
-
-      const chatDigest = chats
-        .map(
-          (c) =>
-            `=== CHAT: ${c.courseName} (id=${c.courseId}, code=${c.courseCode}, archivo=${c.filename}, msgs=${c.messageCount}, rango=${c.dateRange}) ===\n${(c.formattedCorpus || '').slice(-26000)}`
-        )
-        .join('\n\n');
-
-      const audioDigest = audios
-        .map(
-          (a) =>
-            `- [${a.courseName} | ${a.speaker} | ${a.recordedAt} | ${a.filename}]: Resumen: ${a.verifiedSummary}. Puntos: ${(a.extractedPoints || []).join('; ')}.${a.transcript ? ` Transcripción literal: ${a.transcript}` : ''}`
-        )
-        .join('\n');
-
-      const pdfDigest = pdfs
-        .map(
-          (p) =>
-            `=== PDF: ${p.title} (${p.filename}, materia=${p.courseName}, courseId=${p.courseId}) ===\nResumen: ${p.summary}\nFechas clave: ${(p.keyDeadlines || []).join(' | ')}\nRequisitos: ${(p.keyRequirements || []).join(' | ')}\nDiscrepancias: ${(p.discrepancies || []).join(' | ')}\nContenido: ${(p.extractedText || '').slice(0, 6000)}`
-        )
-        .join('\n\n');
-
-      const moodleDigest = hasMoodle
-        ? [
-            '=== DATOS OFICIALES DE UNETI MOODLE ===',
-            `Cursos inscritos (${moodle!.courses.length}): ${moodle!.courses
-              .map(
-                (c) =>
-                  `${c.fullname} [${c.shortname}]${c.channelUrl ? ` (Canal ${c.channelPlatform}: ${c.channelUrl})` : ''}`
-              )
-              .join(' | ')}`,
-            `Eventos y tareas (${moodle!.events.length}):\n${moodle!.events
-              .map(
-                (ev) =>
-                  `- [${ev.courseName}] ${ev.title} | Tipo=${ev.eventType} | Estado=${ev.status}/${ev.submissionStatus} | Fecha=${ev.dueAt ? new Date(ev.dueAt * 1000).toISOString().slice(0, 16) : 'Sin fecha'}`
-              )
-              .join('\n')}`,
-            `Calificaciones (${moodle!.grades.length}):\n${moodle!.grades
-              .map(
-                (g) =>
-                  `- [${g.courseName}] ${g.assignmentName}: ${g.grade !== null ? `${g.grade}/${g.maxGrade ?? 20}` : 'Sin calificar'}`
-              )
-              .join('\n')}`,
-          ].join('\n\n')
-        : '';
-
-      const currentCourses =
-        dbData && dbData.reportState.courses.length > 0
-          ? dbData.reportState.courses
-          : body.currentCourses || [];
-
-      const courseSkeleton = JSON.stringify(
-        currentCourses.map((c) => ({
-          id: c.id,
-          code: c.code,
-          name: c.name,
-          telegramTitle: c.telegramTitle,
-          exportFile: c.exportFile,
-          messageCount: c.messageCount,
-          dateRange: c.dateRange,
-        }))
-      );
-
-      const prompt = `Eres un auditor académico de precisión para UNETI. Fecha de corte actual: ${referenceDate}.
-Debes REGENERAR por completo el modelo consolidado del dashboard y el informe ejecutivo sintetizando TODAS las fuentes vigentes entregadas abajo:
-1. Chats de Telegram almacenados.
-2. Notas de voz y sus transcripciones.
-3. Documentos PDF cargados.
-4. Datos oficiales sincronizados desde UNETI Moodle (cursos, calificaciones y entregas).
-
-Reglas críticas:
-- Usa los courseId exactos existentes cuando aplique (${courseSkeleton}) o crea ids consistentes tipo slug para nuevas materias detectadas.
-- Detecta explícitamente conflictos entre plataformas (Moodle vs Telegram vs PDFs).
-- Mantén "severity" de deadlines estrictamente en uno de: "critical", "upcoming", "postponed", "ongoing", "unconfirmed".
-- Mantén "severity" de discrepancies estrictamente en uno de: "high", "medium", "low".
-- Responde íntegramente en español claro y profesional.
-
-FUENTES DE CHATS:
-${chatDigest || '(Sin chats)'}
-
-NOTAS DE VOZ Y TRANSCRIPCIONES (${audios.length} totales):
-${audioDigest || '(Sin audios)'}
-
-DOCUMENTOS PDF ANALIZADOS (${pdfs.length} totales):
-${pdfDigest || '(Sin PDFs)'}
-
-${moodleDigest}`;
-
-      const reportSchema: Schema = {
-        type: Type.OBJECT,
-        properties: {
-          executiveSummary: { type: Type.STRING },
-          deadlines: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                id: { type: Type.STRING },
-                courseId: { type: Type.STRING },
-                courseCode: { type: Type.STRING },
-                courseName: { type: Type.STRING },
-                title: { type: Type.STRING },
-                dueDate: { type: Type.STRING },
-                displayDate: { type: Type.STRING },
-                severity: { type: Type.STRING },
-                submissionChannel: { type: Type.STRING },
-                modality: { type: Type.STRING },
-                weight: { type: Type.STRING },
-                requirements: { type: Type.ARRAY, items: { type: Type.STRING } },
-                discrepancyNote: { type: Type.STRING },
-                sourceMessages: { type: Type.STRING },
-              },
-              required: [
-                'id',
-                'courseId',
-                'courseCode',
-                'courseName',
-                'title',
-                'dueDate',
-                'displayDate',
-                'severity',
-                'submissionChannel',
-                'modality',
-                'requirements',
-                'sourceMessages',
-              ],
-            },
-          },
-          courses: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                id: { type: Type.STRING },
-                code: { type: Type.STRING },
-                name: { type: Type.STRING },
-                telegramTitle: { type: Type.STRING },
-                exportFile: { type: Type.STRING },
-                messageCount: { type: Type.INTEGER },
-                dateRange: { type: Type.STRING },
-                professor: { type: Type.STRING },
-                schedule: { type: Type.STRING },
-                scheduleChangeNote: { type: Type.STRING },
-                modality: { type: Type.STRING },
-                gradingWeights: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      label: { type: Type.STRING },
-                      weight: { type: Type.STRING },
-                    },
-                    required: ['label', 'weight'],
-                  },
-                },
-                teamPolicy: { type: Type.STRING },
-                submissionChannels: { type: Type.ARRAY, items: { type: Type.STRING } },
-                aiPolicy: { type: Type.STRING },
-                projectRequirements: { type: Type.ARRAY, items: { type: Type.STRING } },
-                technicalDeliverables: { type: Type.ARRAY, items: { type: Type.STRING } },
-                openQuestionsAndRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
-                unexportedReferences: { type: Type.ARRAY, items: { type: Type.STRING } },
-              },
-              required: [
-                'id',
-                'code',
-                'name',
-                'telegramTitle',
-                'exportFile',
-                'messageCount',
-                'dateRange',
-                'professor',
-                'schedule',
-                'modality',
-                'gradingWeights',
-                'teamPolicy',
-                'submissionChannels',
-                'aiPolicy',
-                'projectRequirements',
-                'technicalDeliverables',
-                'openQuestionsAndRisks',
-                'unexportedReferences',
-              ],
-            },
-          },
-          discrepancies: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                id: { type: Type.STRING },
-                courseId: { type: Type.STRING },
-                courseName: { type: Type.STRING },
-                severity: { type: Type.STRING },
-                title: { type: Type.STRING },
-                conflictDetail: { type: Type.STRING },
-                evidenceMessages: { type: Type.STRING },
-                recommendedAction: { type: Type.STRING },
-              },
-              required: [
-                'id',
-                'courseId',
-                'courseName',
-                'severity',
-                'title',
-                'conflictDetail',
-                'evidenceMessages',
-                'recommendedAction',
-              ],
-            },
-          },
-          missingArtifacts: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                courseName: { type: Type.STRING },
-                artifactName: { type: Type.STRING },
-                artifactType: { type: Type.STRING },
-                context: { type: Type.STRING },
-                sourceMessage: { type: Type.STRING },
-              },
-              required: [
-                'courseName',
-                'artifactName',
-                'artifactType',
-                'context',
-                'sourceMessage',
-              ],
-            },
-          },
-        },
-        required: [
-          'executiveSummary',
-          'deadlines',
-          'courses',
-          'discrepancies',
-          'missingArtifacts',
-        ],
-      };
-
-      const aiResponse = await generateStructuredJson<{
-        executiveSummary?: string;
-        deadlines?: AcademicReportState['deadlines'];
-        courses?: AcademicReportState['courses'];
-        discrepancies?: AcademicReportState['discrepancies'];
-        missingArtifacts?: AcademicReportState['missingArtifacts'];
-      }>({
-        uid,
-        prompt,
-        geminiSchema: reportSchema,
-        jsonShapeHint:
-          '{"executiveSummary": string, "deadlines": [...], "courses": [...], "discrepancies": [...], "missingArtifacts": [...]}',
-      });
-
-      const regenerated = aiResponse.data;
-      const generatedAt = new Date().toISOString();
-
-      if (dbData) {
-        const prevReport = dbData.reportState || createEmptyReportState();
-        const nextMissing = Array.isArray(regenerated.missingArtifacts)
-          ? regenerated.missingArtifacts
-          : prevReport.missingArtifacts;
-        const totalMessages = chats.reduce((acc, c) => acc + (c.messageCount || 0), 0);
-        const totalVoiceRefs = chats.reduce((acc, c) => acc + (c.voiceRefsCount || 0), 0);
-        const seededAudioCount = audios.filter((a) => !a.isCustom).length;
-
-        const nextReportState: AcademicReportState = {
-          version: (prevReport.version || 1) + 1,
-          generatedAt,
-          generatedBy: 'gemini-regenerated',
-          executiveSummary: regenerated.executiveSummary || prevReport.executiveSummary,
-          auditStats: {
-            totalChatsAnalyzed: chats.length,
-            totalMessagesProcessed: totalMessages,
-            totalVoiceFilesAvailable: audios.length,
-            totalPdfDocuments: pdfs.length,
-            unexportedVoiceNotesCount: Math.max(0, totalVoiceRefs - seededAudioCount),
-            unexportedPdfCount: nextMissing.filter((item) => item.artifactType === 'PDF').length,
-            dateWindow: referenceDate,
-          },
-          deadlines:
-            Array.isArray(regenerated.deadlines) && regenerated.deadlines.length > 0
-              ? regenerated.deadlines
-              : prevReport.deadlines,
-          courses:
-            Array.isArray(regenerated.courses) && regenerated.courses.length > 0
-              ? regenerated.courses
-              : prevReport.courses,
-          discrepancies: Array.isArray(regenerated.discrepancies)
-            ? regenerated.discrepancies
-            : prevReport.discrepancies,
-          missingArtifacts: nextMissing,
-        };
-        await saveUserReportState(uid, nextReportState, false);
-      }
-
+      const body = (req.body || {}) as RegenerateReportInputBody;
+      const result = await runReportGenerationSync({ uid, body });
       return res.json({
-        regenerated,
-        model: aiResponse.model,
-        provider: aiResponse.provider,
-        generatedAt,
+        regenerated: result.regenerated,
+        model: result.model,
+        provider: result.provider,
+        generatedAt: result.generatedAt,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al regenerar el reporte.';
