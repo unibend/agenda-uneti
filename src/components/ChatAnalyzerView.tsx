@@ -9,8 +9,11 @@ import {
   FileJson,
   FolderOpen,
   Loader2,
+  PauseCircle,
+  Play,
   RefreshCw,
   RotateCcw,
+  Square,
   Trash2,
   Upload,
   X,
@@ -19,6 +22,7 @@ import { authorizedFetch } from '../lib/apiClient';
 import {
   collectDroppedFiles,
   collectInputFiles,
+  describeFileAccessError,
   DiscoveredFile,
   FlaggedJsonFile,
   FolderScanSummary,
@@ -39,7 +43,7 @@ interface ChatAnalyzerViewProps {
   onRegenerateReport: () => Promise<void>;
 }
 
-type QueueStatus = 'pending' | 'analyzing' | 'ready' | 'error';
+type QueueStatus = 'pending' | 'analyzing' | 'stopped' | 'ready' | 'error';
 
 interface BatchQueueItem {
   id: string;
@@ -59,6 +63,8 @@ interface BatchQueueItem {
   targetSlotId: string;
   included: boolean;
 }
+
+const AI_REQUEST_TIMEOUT_MS = 90000;
 
 function normalizeText(value: string): string {
   return value
@@ -111,6 +117,13 @@ function formatSourceLabel(source: string): string {
   return 'Canónico';
 }
 
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
 export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
   storedChats,
   pendingRegeneration,
@@ -127,7 +140,7 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
   const [scanSummaryNote, setScanSummaryNote] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Gate state when non-chat JSON files are detected alongside or instead of valid chats
+  // Gate state when non-chat JSON files or unreadable OS paths are detected
   const [flaggedReview, setFlaggedReview] = useState<FolderScanSummary | null>(null);
 
   // Active batch queue (analyzing + review before saving)
@@ -135,11 +148,11 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
   const [expandedDeadlines, setExpandedDeadlines] = useState<Record<string, boolean>>({});
 
   const dragCounterRef = useRef(0);
-  const cancelAnalysisRef = useRef(false);
+  const userStopRequestedRef = useRef(false);
+  const activeAbortControllerRef = useRef<AbortController | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Set webkitdirectory imperatively so TypeScript strict DOM attributes stay clean
   useEffect(() => {
     if (folderInputRef.current) {
       folderInputRef.current.setAttribute('webkitdirectory', '');
@@ -147,8 +160,19 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
     }
   }, []);
 
+  useEffect(() => {
+    return () => {
+      userStopRequestedRef.current = true;
+      activeAbortControllerRef.current?.abort();
+    };
+  }, []);
+
   const resetStagingState = () => {
-    cancelAnalysisRef.current = true;
+    userStopRequestedRef.current = true;
+    activeAbortControllerRef.current?.abort();
+    activeAbortControllerRef.current = null;
+    setAnalyzingBatch(false);
+    setScanning(false);
     setFlaggedReview(null);
     setBatchQueue([]);
     setExpandedDeadlines({});
@@ -156,10 +180,168 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
     setErrorMsg('');
   };
 
+  const handleStopOngoingAnalyses = () => {
+    userStopRequestedRef.current = true;
+    activeAbortControllerRef.current?.abort(
+      new DOMException('Análisis detenido por el usuario.', 'AbortError')
+    );
+  };
+
+  const runAnalysisForIds = async (
+    itemsSource: BatchQueueItem[],
+    targetIds: string[]
+  ) => {
+    const idSet = new Set(targetIds);
+    const itemsToProcess = itemsSource.filter((item) => idSet.has(item.id));
+    if (itemsToProcess.length === 0) return;
+
+    userStopRequestedRef.current = false;
+    setErrorMsg('');
+    setSavedNotice('');
+    setAnalyzingBatch(true);
+
+    // Reset targeted items to pending before starting loop
+    setBatchQueue((prev) =>
+      prev.map((q) =>
+        idSet.has(q.id) ? { ...q, status: 'pending', error: undefined } : q
+      )
+    );
+
+    try {
+      for (const item of itemsToProcess) {
+        if (userStopRequestedRef.current) {
+          break;
+        }
+
+        setBatchQueue((prev) =>
+          prev.map((q) =>
+            q.id === item.id ? { ...q, status: 'analyzing', error: undefined } : q
+          )
+        );
+
+        const controller = new AbortController();
+        activeAbortControllerRef.current = controller;
+        let timedOut = false;
+        const timeoutTimer = setTimeout(() => {
+          timedOut = true;
+          controller.abort(
+            new DOMException('Tiempo de espera agotado al analizar el chat.', 'AbortError')
+          );
+        }, AI_REQUEST_TIMEOUT_MS);
+
+        try {
+          const res = await authorizedFetch('/api/analyze-export', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              chatJson: item.stagedChat.chat,
+              filename: item.filename,
+              relativePath: item.relativePath,
+            }),
+          });
+
+          const rawResponseText = await res.text();
+          let data: {
+            analysis?: CustomAnalysisResult;
+            messageCount?: number;
+            normalizedChatName?: string;
+            error?: string;
+          } = {};
+          try {
+            data = JSON.parse(rawResponseText);
+          } catch {
+            if (!res.ok) {
+              throw new Error(
+                `El servidor respondió HTTP ${res.status} sin JSON válido.`
+              );
+            }
+          }
+
+          if (!res.ok || !data.analysis) {
+            throw new Error(
+              data.error || 'No se pudo analizar la exportación de Telegram.'
+            );
+          }
+
+          const resolvedTitle =
+            item.telegramTitle && item.telegramTitle !== 'Chat de Telegram'
+              ? item.telegramTitle
+              : data.analysis.courseName || data.normalizedChatName || item.filename;
+
+          const refinedSlot = autoMatchChatSlot(
+            `${resolvedTitle} ${data.analysis.courseName || ''}`,
+            item.relativePath || item.filename,
+            storedChats
+          );
+
+          setBatchQueue((prev) =>
+            prev.map((q) =>
+              q.id === item.id
+                ? {
+                    ...q,
+                    status: 'ready',
+                    telegramTitle: resolvedTitle,
+                    analysis: data.analysis,
+                    targetSlotId: refinedSlot,
+                    included: true,
+                    error: undefined,
+                  }
+                : q
+            )
+          );
+        } catch (err) {
+          if (userStopRequestedRef.current && isAbortError(err)) {
+            // Mark interrupted item + any unstarted items in this run as stopped so user can resume
+            setBatchQueue((prev) =>
+              prev.map((q) =>
+                q.id === item.id || (idSet.has(q.id) && q.status === 'pending')
+                  ? { ...q, status: 'stopped', error: undefined }
+                  : q
+              )
+            );
+            break;
+          }
+
+          const msg = timedOut
+            ? 'Tiempo de espera agotado (90 s) al analizar este chat. Puedes reintentarlo.'
+            : err instanceof Error
+              ? err.message
+              : 'Error al analizar el archivo JSON.';
+
+          setBatchQueue((prev) =>
+            prev.map((q) =>
+              q.id === item.id
+                ? { ...q, status: 'error', error: msg, included: false }
+                : q
+            )
+          );
+        } finally {
+          clearTimeout(timeoutTimer);
+          if (activeAbortControllerRef.current === controller) {
+            activeAbortControllerRef.current = null;
+          }
+        }
+      }
+
+      if (userStopRequestedRef.current) {
+        setBatchQueue((prev) =>
+          prev.map((q) =>
+            idSet.has(q.id) && (q.status === 'pending' || q.status === 'analyzing')
+              ? { ...q, status: 'stopped', error: undefined }
+              : q
+          )
+        );
+      }
+    } finally {
+      activeAbortControllerRef.current = null;
+      setAnalyzingBatch(false);
+    }
+  };
+
   const analyzeStagedChats = async (stagedChats: StagedValidChat[]) => {
     if (stagedChats.length === 0) return;
 
-    cancelAnalysisRef.current = false;
     setFlaggedReview(null);
     setErrorMsg('');
     setSavedNotice('');
@@ -186,148 +368,50 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
     }));
 
     setBatchQueue(initialQueue);
-    setAnalyzingBatch(true);
-
-    for (const item of initialQueue) {
-      if (cancelAnalysisRef.current) break;
-
-      setBatchQueue((prev) =>
-        prev.map((q) => (q.id === item.id ? { ...q, status: 'analyzing', error: undefined } : q))
-      );
-
-      try {
-        const res = await authorizedFetch('/api/analyze-export', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chatJson: item.stagedChat.chat,
-            filename: item.filename,
-            relativePath: item.relativePath,
-          }),
-        });
-
-        const data = (await res.json()) as {
-          analysis?: CustomAnalysisResult;
-          messageCount?: number;
-          normalizedChatName?: string;
-          error?: string;
-        };
-
-        if (!res.ok || !data.analysis) {
-          throw new Error(data.error || 'No se pudo analizar la exportación de Telegram.');
-        }
-
-        const resolvedTitle =
-          item.telegramTitle && item.telegramTitle !== 'Chat de Telegram'
-            ? item.telegramTitle
-            : data.analysis.courseName || data.normalizedChatName || item.filename;
-
-        const refinedSlot = autoMatchChatSlot(
-          `${resolvedTitle} ${data.analysis.courseName || ''}`,
-          item.relativePath || item.filename,
-          storedChats
-        );
-
-        setBatchQueue((prev) =>
-          prev.map((q) =>
-            q.id === item.id
-              ? {
-                  ...q,
-                  status: 'ready',
-                  telegramTitle: resolvedTitle,
-                  analysis: data.analysis,
-                  targetSlotId: refinedSlot,
-                }
-              : q
-          )
-        );
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Error al analizar el archivo JSON.';
-        setBatchQueue((prev) =>
-          prev.map((q) =>
-            q.id === item.id
-              ? { ...q, status: 'error', error: msg, included: false }
-              : q
-          )
-        );
-      }
-    }
-
-    setAnalyzingBatch(false);
-  };
-
-  const handleRetryFailedItem = async (itemId: string) => {
-    const target = batchQueue.find((q) => q.id === itemId);
-    if (!target || analyzingBatch) return;
-
-    cancelAnalysisRef.current = false;
-    setAnalyzingBatch(true);
-    setBatchQueue((prev) =>
-      prev.map((q) => (q.id === itemId ? { ...q, status: 'analyzing', error: undefined } : q))
+    await runAnalysisForIds(
+      initialQueue,
+      initialQueue.map((q) => q.id)
     );
-
-    try {
-      const res = await authorizedFetch('/api/analyze-export', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chatJson: target.stagedChat.chat,
-          filename: target.filename,
-          relativePath: target.relativePath,
-        }),
-      });
-
-      const data = (await res.json()) as {
-        analysis?: CustomAnalysisResult;
-        normalizedChatName?: string;
-        error?: string;
-      };
-
-      if (!res.ok || !data.analysis) {
-        throw new Error(data.error || 'No se pudo analizar la exportación de Telegram.');
-      }
-
-      const resolvedTitle =
-        target.telegramTitle && target.telegramTitle !== 'Chat de Telegram'
-          ? target.telegramTitle
-          : data.analysis.courseName || data.normalizedChatName || target.filename;
-
-      const refinedSlot = autoMatchChatSlot(
-        `${resolvedTitle} ${data.analysis.courseName || ''}`,
-        target.relativePath || target.filename,
-        storedChats
-      );
-
-      setBatchQueue((prev) =>
-        prev.map((q) =>
-          q.id === itemId
-            ? {
-                ...q,
-                status: 'ready',
-                telegramTitle: resolvedTitle,
-                analysis: data.analysis,
-                targetSlotId: refinedSlot,
-                included: true,
-              }
-            : q
-        )
-      );
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Error al reintentar análisis.';
-      setBatchQueue((prev) =>
-        prev.map((q) =>
-          q.id === itemId ? { ...q, status: 'error', error: msg, included: false } : q
-        )
-      );
-    } finally {
-      setAnalyzingBatch(false);
-    }
   };
 
-  const processDiscoveredFiles = async (discovered: DiscoveredFile[]) => {
-    if (discovered.length === 0) return;
+  const handleRetryItem = async (itemId: string) => {
+    if (analyzingBatch) return;
+    await runAnalysisForIds(batchQueue, [itemId]);
+  };
+
+  const handleRetryAllFailed = async () => {
+    if (analyzingBatch) return;
+    const failedIds = batchQueue
+      .filter((q) => q.status === 'error')
+      .map((q) => q.id);
+    if (failedIds.length === 0) return;
+    await runAnalysisForIds(batchQueue, failedIds);
+  };
+
+  const handleResumeStoppedItem = async (itemId: string) => {
+    if (analyzingBatch) return;
+    await runAnalysisForIds(batchQueue, [itemId]);
+  };
+
+  const handleResumeAllStopped = async () => {
+    if (analyzingBatch) return;
+    const stoppedIds = batchQueue
+      .filter((q) => q.status === 'stopped' || q.status === 'pending')
+      .map((q) => q.id);
+    if (stoppedIds.length === 0) return;
+    await runAnalysisForIds(batchQueue, stoppedIds);
+  };
+
+  const processDiscoveredFiles = async (
+    discovered: DiscoveredFile[],
+    readErrors: FlaggedJsonFile[] = []
+  ) => {
+    if (discovered.length === 0 && readErrors.length === 0) {
+      setErrorMsg(
+        'No se pudieron leer archivos desde la ubicación seleccionada. En Linux, el navegador suele bloquear carpetas ocultas (que empiezan con ".") o rutas sin permisos; mueve la carpeta a una ubicación normal e inténtalo de nuevo.'
+      );
+      return;
+    }
 
     setErrorMsg('');
     setSavedNotice('');
@@ -338,9 +422,9 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
     setScanning(true);
 
     try {
-      const summary = await scanAndNormalizeFiles(discovered);
+      const summary = await scanAndNormalizeFiles(discovered, readErrors);
 
-      if (summary.totalJsonFound === 0) {
+      if (summary.totalJsonFound === 0 && summary.flaggedFiles.length === 0) {
         setErrorMsg(
           `No se encontró ningún archivo .json entre los ${summary.totalFilesScanned} elementos seleccionados.`
         );
@@ -353,7 +437,7 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
         );
       }
 
-      // Pause and ask the user if any non-chat JSON files (e.g. polls/*.json) were flagged
+      // Pause and ask the user if any non-chat JSONs or unreadable files/folders were flagged
       if (summary.flaggedFiles.length > 0) {
         setFlaggedReview(summary);
         return;
@@ -361,21 +445,29 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
 
       await analyzeStagedChats(summary.validChats);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Error al explorar los archivos o carpetas seleccionados.'
-      );
+      setErrorMsg(describeFileAccessError(err));
     } finally {
       setScanning(false);
     }
   };
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const discovered = collectInputFiles(e.target.files);
-    e.target.value = '';
-    if (discovered.length === 0) return;
-    await processDiscoveredFiles(discovered);
+    try {
+      const discovered = collectInputFiles(e.target.files);
+      e.target.value = '';
+      if (discovered.length === 0) {
+        setErrorMsg(
+          'El navegador no devolvió ningún archivo legible. Si intentaste subir desde una carpeta oculta (.) en Linux o una ruta sin permisos, cópiala a una carpeta visible e inténtalo nuevamente.'
+        );
+        return;
+      }
+      await processDiscoveredFiles(discovered);
+    } catch (err) {
+      e.target.value = '';
+      setScanning(false);
+      setAnalyzingBatch(false);
+      setErrorMsg(describeFileAccessError(err));
+    }
   };
 
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
@@ -409,8 +501,15 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
     setIsDragging(false);
     if (scanning || analyzingBatch || savingBatch) return;
 
-    const discovered = await collectDroppedFiles(e.dataTransfer);
-    await processDiscoveredFiles(discovered);
+    setScanning(true);
+    try {
+      const { files, readErrors } = await collectDroppedFiles(e.dataTransfer);
+      await processDiscoveredFiles(files, readErrors);
+    } catch (err) {
+      setErrorMsg(describeFileAccessError(err));
+    } finally {
+      setScanning(false);
+    }
   };
 
   const includedReadyItems = useMemo(
@@ -442,8 +541,11 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
     ).length;
     const readyCount = batchQueue.filter((q) => q.status === 'ready').length;
     const errorCount = batchQueue.filter((q) => q.status === 'error').length;
-    return { total, completed, readyCount, errorCount };
-  }, [batchQueue]);
+    const stoppedCount = batchQueue.filter(
+      (q) => q.status === 'stopped' || (!analyzingBatch && q.status === 'pending')
+    ).length;
+    return { total, completed, readyCount, errorCount, stoppedCount };
+  }, [batchQueue, analyzingBatch]);
 
   const handleConfirmBatchSave = async () => {
     if (includedReadyItems.length === 0 || analyzingBatch) return;
@@ -658,7 +760,7 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
         )}
       </div>
 
-      {/* Flagged Non-Chat JSON Gate */}
+      {/* Flagged Non-Chat JSON or Unreadable File/Folder Gate */}
       {flaggedReview && (
         <div className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] p-6 dark:border-[#78350F] dark:bg-[#451A03]/30">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -666,12 +768,12 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#D97706] dark:text-[#FBBF24]" />
               <div>
                 <h3 className="font-display text-base font-bold text-[#92400E] dark:text-[#FDE68A]">
-                  Se detectaron {flaggedReview.flaggedFiles.length} archivo(s) JSON que no son chats de Telegram
+                  Se detectaron {flaggedReview.flaggedFiles.length} archivo(s) o rutas no válidas
                 </h3>
                 <p className="mt-1 text-xs text-[#B45309] dark:text-[#FCD34D]">
                   {flaggedReview.validChats.length > 0
-                    ? `Además se encontraron ${flaggedReview.validChats.length} chat(s) válidos listos para analizar. Puedes omitir los archivos no válidos para continuar o cancelar e intentar subir otra selección.`
-                    : 'No se encontró ningún historial de chat válido entre los archivos JSON escaneados. Revisa el listado e intenta subir nuevamente.'}
+                    ? `Además se encontraron ${flaggedReview.validChats.length} chat(s) válidos listos para analizar. Puedes omitir los elementos marcados para continuar o cancelar e intentar subir otra selección.`
+                    : 'No se encontró ningún historial de chat legible y válido. Revisa los detalles abajo e intenta nuevamente.'}
                 </p>
               </div>
             </div>
@@ -686,7 +788,7 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                 <span className="truncate font-mono font-medium text-[#0F172A] dark:text-[#F1F5F9]">
                   {f.relativePath}
                 </span>
-                <span className="shrink-0 text-[#B45309] dark:text-[#FCD34D]">{f.reason}</span>
+                <span className="text-[#B45309] dark:text-[#FCD34D]">{f.reason}</span>
               </div>
             ))}
           </div>
@@ -737,6 +839,14 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{progressStats.readyCount} listos</span>
+                {progressStats.stoppedCount > 0 && !analyzingBatch && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#D97706] dark:text-[#FBBF24]">
+                      {progressStats.stoppedCount} detenidos
+                    </span>
+                  </>
+                )}
                 {progressStats.errorCount > 0 && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -752,16 +862,38 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
               {analyzingBatch ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    cancelAnalysisRef.current = true;
-                  }}
+                  onClick={handleStopOngoingAnalyses}
                   className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs font-medium text-[#991B1B] hover:bg-[#FEE2E2] dark:border-[#7F1D1D] dark:bg-[#450A0A]/60 dark:text-[#FCA5A5]"
                 >
-                  <X className="h-3.5 w-3.5" />
-                  <span>Detener restantes</span>
+                  <Square className="h-3.5 w-3.5" />
+                  <span>Detener análisis</span>
                 </button>
               ) : (
                 <>
+                  {progressStats.stoppedCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={savingBatch}
+                      onClick={() => void handleResumeAllStopped()}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-xs font-medium text-[#92400E] hover:bg-[#FEF3C7] disabled:opacity-50 dark:border-[#78350F] dark:bg-[#451A03]/60 dark:text-[#FDE68A] dark:hover:bg-[#78350F]/60"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>Reanudar detenidos ({progressStats.stoppedCount})</span>
+                    </button>
+                  )}
+
+                  {progressStats.errorCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={savingBatch}
+                      onClick={() => void handleRetryAllFailed()}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs font-medium text-[#991B1B] hover:bg-[#FEE2E2] disabled:opacity-50 dark:border-[#7F1D1D] dark:bg-[#450A0A]/60 dark:text-[#FCA5A5] dark:hover:bg-[#7F1D1D]/60"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Reintentar fallidos ({progressStats.errorCount})</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     disabled={savingBatch}
@@ -809,6 +941,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
             {batchQueue.map((item) => {
               const isExpanded = Boolean(expandedDeadlines[item.id]);
               const deadlines = item.analysis?.deadlines || [];
+              const isStopped =
+                item.status === 'stopped' || (!analyzingBatch && item.status === 'pending');
 
               return (
                 <div key={item.id} className="py-4 first:pt-0 last:pb-0">
@@ -821,9 +955,15 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                             Analizando...
                           </span>
                         )}
-                        {item.status === 'pending' && (
+                        {analyzingBatch && item.status === 'pending' && (
                           <span className="font-medium text-[#64748B] dark:text-[#94A3B8]">
                             En espera
+                          </span>
+                        )}
+                        {isStopped && (
+                          <span className="inline-flex items-center gap-1 font-medium text-[#D97706] dark:text-[#FBBF24]">
+                            <PauseCircle className="h-3.5 w-3.5" />
+                            Detenido
                           </span>
                         )}
                         {item.status === 'ready' && (
@@ -972,11 +1112,24 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                         </>
                       )}
 
+                      {isStopped && !analyzingBatch && (
+                        <button
+                          type="button"
+                          disabled={savingBatch}
+                          onClick={() => void handleResumeStoppedItem(item.id)}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-xs font-medium text-[#92400E] hover:bg-[#FEF3C7] disabled:opacity-50 dark:border-[#78350F] dark:bg-[#451A03]/60 dark:text-[#FDE68A] dark:hover:bg-[#78350F]/60"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          <span>Reanudar</span>
+                        </button>
+                      )}
+
                       {item.status === 'error' && !analyzingBatch && (
                         <button
                           type="button"
-                          onClick={() => void handleRetryFailedItem(item.id)}
-                          className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]"
+                          disabled={savingBatch}
+                          onClick={() => void handleRetryItem(item.id)}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-50 dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
                           <span>Reintentar</span>

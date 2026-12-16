@@ -93,6 +93,9 @@ export async function authorizedFetch(
   init: RequestInit = {}
 ): Promise<Response> {
   const token = await getCurrentIdToken();
+  if (init.signal?.aborted) {
+    throw new DOMException('La solicitud fue cancelada.', 'AbortError');
+  }
   const headers = new Headers(init.headers);
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);

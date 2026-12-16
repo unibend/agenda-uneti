@@ -22,6 +22,11 @@ export interface FlaggedJsonFile {
   reason: string;
 }
 
+export interface DropCollectionResult {
+  files: DiscoveredFile[];
+  readErrors: FlaggedJsonFile[];
+}
+
 export interface FolderScanSummary {
   totalFilesScanned: number;
   totalJsonFound: number;
@@ -57,50 +62,139 @@ interface FsDirectoryEntryLike extends FsEntryLike {
   createReader: () => FsDirectoryReaderLike;
 }
 
-function readFileEntry(entry: FsFileEntryLike): Promise<DiscoveredFile> {
-  return new Promise((resolve, reject) => {
-    entry.file(
-      (file) => {
-        const cleanPath = (entry.fullPath || '').replace(/^\/+/, '') || file.name;
-        resolve({ file, relativePath: cleanPath });
+const LOCAL_FILE_IO_TIMEOUT_MS = 12000;
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  timeoutMessage: string
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
       },
-      (err) => reject(err)
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
     );
   });
 }
 
+export function describeFileAccessError(err: unknown, pathHint?: string): string {
+  const name =
+    err instanceof DOMException || err instanceof Error ? err.name : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const isDotPath = Boolean(pathHint && /(^|\/)\.[^/]/.test(pathHint));
+
+  if (
+    name === 'NotReadableError' ||
+    name === 'SecurityError' ||
+    name === 'NotAllowedError'
+  ) {
+    return isDotPath
+      ? 'Acceso denegado por el sistema o navegador (posible carpeta oculta con punto "." o restricción de permisos en Linux).'
+      : 'El navegador o sistema operativo bloqueó la lectura del archivo (verifica permisos de lectura).';
+  }
+  if (name === 'NotFoundError') {
+    return 'El archivo o carpeta no pudo ser leído (ruta inaccesible o movida).';
+  }
+  if (msg) {
+    return msg;
+  }
+  return isDotPath
+    ? 'No se pudo leer desde una carpeta oculta (.) por restricciones del navegador o sistema.'
+    : 'No se pudo leer el archivo desde el disco.';
+}
+
+function readFileEntry(entry: FsFileEntryLike): Promise<DiscoveredFile> {
+  const entryPath = (entry.fullPath || '').replace(/^\/+/, '') || entry.name;
+  return withTimeout(
+    new Promise<DiscoveredFile>((resolve, reject) => {
+      entry.file(
+        (file) => {
+          resolve({ file, relativePath: entryPath || file.name });
+        },
+        (err) => reject(err)
+      );
+    }),
+    LOCAL_FILE_IO_TIMEOUT_MS,
+    `Tiempo de espera agotado al leer "${entryPath}". Verifica que el navegador tenga permiso para acceder a esta ruta.`
+  );
+}
+
 async function readAllDirectoryEntries(
-  reader: FsDirectoryReaderLike
+  reader: FsDirectoryReaderLike,
+  dirPath: string
 ): Promise<FsEntryLike[]> {
   const allEntries: FsEntryLike[] = [];
   // Browsers like Chrome return entries in batches (often max 100 per call)
   while (true) {
-    const batch = await new Promise<FsEntryLike[]>((resolve, reject) => {
-      reader.readEntries(resolve, reject);
-    });
+    const batch = await withTimeout(
+      new Promise<FsEntryLike[]>((resolve, reject) => {
+        reader.readEntries(resolve, reject);
+      }),
+      LOCAL_FILE_IO_TIMEOUT_MS,
+      `Tiempo de espera agotado al abrir la carpeta "${dirPath}".`
+    );
     if (!batch || batch.length === 0) break;
     allEntries.push(...batch);
   }
   return allEntries;
 }
 
-async function traverseEntry(entry: FsEntryLike): Promise<DiscoveredFile[]> {
+async function traverseEntry(
+  entry: FsEntryLike,
+  readErrors: FlaggedJsonFile[],
+  depth = 0
+): Promise<DiscoveredFile[]> {
+  const cleanPath = (entry.fullPath || '').replace(/^\/+/, '') || entry.name;
+
   if (entry.isFile) {
     try {
       const discovered = await readFileEntry(entry as FsFileEntryLike);
       return [discovered];
-    } catch {
+    } catch (err) {
+      readErrors.push({
+        id: `read-err-${Date.now()}-${readErrors.length}`,
+        filename: entry.name,
+        relativePath: cleanPath,
+        reason: describeFileAccessError(err, cleanPath),
+      });
       return [];
     }
   }
 
   if (entry.isDirectory) {
+    if (depth > 25) {
+      readErrors.push({
+        id: `read-err-${Date.now()}-${readErrors.length}`,
+        filename: entry.name,
+        relativePath: cleanPath,
+        reason: 'Profundidad de subcarpetas excesiva.',
+      });
+      return [];
+    }
+
     try {
       const reader = (entry as FsDirectoryEntryLike).createReader();
-      const children = await readAllDirectoryEntries(reader);
-      const nested = await Promise.all(children.map((child) => traverseEntry(child)));
+      const children = await readAllDirectoryEntries(reader, cleanPath);
+      const nested = await Promise.all(
+        children.map((child) => traverseEntry(child, readErrors, depth + 1))
+      );
       return nested.flat();
-    } catch {
+    } catch (err) {
+      readErrors.push({
+        id: `read-err-${Date.now()}-${readErrors.length}`,
+        filename: entry.name,
+        relativePath: cleanPath,
+        reason: describeFileAccessError(err, cleanPath),
+      });
       return [];
     }
   }
@@ -110,7 +204,7 @@ async function traverseEntry(entry: FsEntryLike): Promise<DiscoveredFile[]> {
 
 export async function collectDroppedFiles(
   dataTransfer: DataTransfer
-): Promise<DiscoveredFile[]> {
+): Promise<DropCollectionResult> {
   // Capture FileSystemEntry objects synchronously before any await because DataTransferItemList clears after event tick
   const items = Array.from(dataTransfer.items || []);
   const entries: FsEntryLike[] = [];
@@ -124,10 +218,13 @@ export async function collectDroppedFiles(
   }
 
   const fallbackFiles = Array.from(dataTransfer.files || []);
+  const readErrors: FlaggedJsonFile[] = [];
   let collected: DiscoveredFile[];
 
   if (entries.length > 0) {
-    const traversed = await Promise.all(entries.map((entry) => traverseEntry(entry)));
+    const traversed = await Promise.all(
+      entries.map((entry) => traverseEntry(entry, readErrors))
+    );
     collected = traversed.flat();
   } else {
     collected = fallbackFiles.map((file) => {
@@ -141,12 +238,14 @@ export async function collectDroppedFiles(
 
   // Deduplicate by relative path + size
   const seen = new Set<string>();
-  return collected.filter((item) => {
+  const uniqueFiles = collected.filter((item) => {
     const key = `${item.relativePath}:${item.file.size}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
+
+  return { files: uniqueFiles, readErrors };
 }
 
 export function collectInputFiles(fileList: FileList | null): DiscoveredFile[] {
@@ -173,20 +272,39 @@ function isJsonCandidate(file: File): boolean {
   return file.type === 'application/json';
 }
 
+function readFileTextSafe(file: File, relativePath: string): Promise<string> {
+  return withTimeout(
+    file.text(),
+    LOCAL_FILE_IO_TIMEOUT_MS,
+    `Tiempo de espera agotado al leer "${relativePath}". Si está en una carpeta oculta (.) en Linux, cópialo a una carpeta normal e inténtalo de nuevo.`
+  );
+}
+
 export async function scanAndNormalizeFiles(
-  discovered: DiscoveredFile[]
+  discovered: DiscoveredFile[],
+  initialReadErrors: FlaggedJsonFile[] = []
 ): Promise<FolderScanSummary> {
   const jsonFiles = discovered.filter((d) => isJsonCandidate(d.file));
   const ignoredNonJsonCount = discovered.length - jsonFiles.length;
 
   const validChats: StagedValidChat[] = [];
-  const flaggedFiles: FlaggedJsonFile[] = [];
+  const flaggedFiles: FlaggedJsonFile[] = [...initialReadErrors];
 
   for (let idx = 0; idx < jsonFiles.length; idx++) {
     const item = jsonFiles[idx];
     const entryId = `scan-${Date.now()}-${idx}`;
     try {
-      const rawText = await item.file.text();
+      const rawText = await readFileTextSafe(item.file, item.relativePath);
+      if (!rawText.trim()) {
+        flaggedFiles.push({
+          id: entryId,
+          filename: item.file.name,
+          relativePath: item.relativePath,
+          reason: 'El archivo está vacío o el sistema bloqueó su contenido.',
+        });
+        continue;
+      }
+
       let parsed: unknown;
       try {
         parsed = JSON.parse(rawText);
@@ -221,12 +339,12 @@ export async function scanAndNormalizeFiles(
         relativePath: item.relativePath,
         chat: norm.chat,
       });
-    } catch {
+    } catch (err) {
       flaggedFiles.push({
         id: entryId,
         filename: item.file.name,
         relativePath: item.relativePath,
-        reason: 'No se pudo leer el archivo desde el navegador.',
+        reason: describeFileAccessError(err, item.relativePath),
       });
     }
   }
