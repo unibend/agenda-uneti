@@ -34,6 +34,7 @@ import {
   saveUserPreferences,
   syncMoodleNow,
   type AiProviderKind,
+  type BulkDeleteScope,
   type PublicUserConfigSummary,
   type ServerHealthStatus,
   type SttProviderKind,
@@ -46,6 +47,13 @@ import {
   sendVerificationToCurrentUser,
 } from '../lib/firebase';
 import type { ThemeMode } from '../hooks/useTheme';
+import type { AppUpdateState } from '../lib/appUpdater';
+import {
+  APP_BUILD_ID,
+  APP_VERSION,
+  CACHE_SCHEMA_VERSION,
+  formatShortBuildId,
+} from '../lib/appVersion';
 import type { MoodleSnapshotPayload } from '../types/academic';
 import { PWAInstallButton } from './PWAInstallUI';
 
@@ -60,6 +68,11 @@ interface SettingsViewProps {
   hostGeminiFallbackEnabled?: boolean;
   healthStatus: ServerHealthStatus | null;
   checkingHealth: boolean;
+  connectionMode?: 'connected' | 'cached' | 'waking' | 'offline';
+  pendingOutboxCount?: number;
+  lastSyncedAt?: string | null;
+  syncingOutbox?: boolean;
+  appUpdate?: AppUpdateState;
   config: PublicUserConfigSummary | null;
   moodle: MoodleSnapshotPayload | null;
   counts: {
@@ -73,6 +86,9 @@ interface SettingsViewProps {
   theme?: ThemeMode;
   onToggleTheme?: () => void;
   onPingServer: () => Promise<void>;
+  onSyncOutboxNow?: () => Promise<void>;
+  onCheckForUpdate?: () => Promise<void>;
+  onApplyUpdate?: () => void;
   onConfigUpdated: (next: PublicUserConfigSummary) => void;
   onMoodleUpdated: (next: MoodleSnapshotPayload) => void;
   onAuthMethodsChanged?: (state: { providers: string[]; emailVerified: boolean }) => void;
@@ -80,6 +96,7 @@ interface SettingsViewProps {
   onSelectBackupFile: (file: File) => Promise<void>;
   onResetLocalWorkspace: () => Promise<void>;
   onAccountDataWiped: () => Promise<void>;
+  onBulkDeleteScope?: (scope: BulkDeleteScope) => Promise<void>;
   onSignOut: () => Promise<void>;
   onNavigateTab: (tab: 'analyzer' | 'audio' | 'pdfs') => void;
 }
@@ -102,6 +119,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   hostGeminiFallbackEnabled = false,
   healthStatus,
   checkingHealth,
+  connectionMode,
+  pendingOutboxCount = 0,
+  lastSyncedAt,
+  syncingOutbox = false,
+  appUpdate,
   config,
   moodle,
   counts,
@@ -109,6 +131,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   theme = 'dark',
   onToggleTheme,
   onPingServer,
+  onSyncOutboxNow,
+  onCheckForUpdate,
+  onApplyUpdate,
   onConfigUpdated,
   onMoodleUpdated,
   onAuthMethodsChanged,
@@ -116,6 +141,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSelectBackupFile,
   onResetLocalWorkspace,
   onAccountDataWiped,
+  onBulkDeleteScope,
   onSignOut,
   onNavigateTab,
 }) => {
@@ -156,6 +182,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [confirmResetLocal, setConfirmResetLocal] = useState(false);
   const [confirmWipeCloud, setConfirmWipeCloud] = useState(false);
   const [wiping, setWiping] = useState(false);
+  const [confirmBulkScope, setConfirmBulkScope] = useState<BulkDeleteScope | null>(null);
+  const [bulkDeletingScope, setBulkDeletingScope] = useState<BulkDeleteScope | null>(null);
 
   // Account linking state
   const [linkedProviders, setLinkedProviders] = useState<string[]>(authProviders);
@@ -1445,6 +1473,154 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </form>
 
+              {/* Granular Bulk Delete Panel */}
+              {onBulkDeleteScope && (
+                <div className="space-y-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-4 dark:border-slate-800 dark:bg-slate-900/60">
+                  <div>
+                    <div className="font-semibold text-[#0F172A] dark:text-slate-100">
+                      Limpieza rápida y borrado masivo
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                      Borra categorías completas de la nube y de tu caché local en un paso. Tu cuenta, claves de IA, apodos y Moodle se conservan.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {(
+                      [
+                        {
+                          scope: 'chats' as BulkDeleteScope,
+                          label: 'Eliminar todos los chats',
+                          desc: `${counts.chats} chats de Telegram cargados`,
+                          disabled: counts.chats === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'pdfs' as BulkDeleteScope,
+                          label: 'Eliminar todos los PDFs',
+                          desc: `${counts.pdfs} documentos e imágenes`,
+                          disabled: counts.pdfs === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'audios' as BulkDeleteScope,
+                          label: 'Eliminar todos los audios',
+                          desc: `${counts.audios} notas de voz y transcripciones`,
+                          disabled: counts.audios === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'threads' as BulkDeleteScope,
+                          label: 'Eliminar hilos de consulta',
+                          desc: `${counts.threads} conversaciones guardadas`,
+                          disabled: counts.threads === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'report' as BulkDeleteScope,
+                          label: 'Reiniciar reporte generado',
+                          desc: `${counts.courses} materias y checklist (conserva fuentes)`,
+                          disabled: counts.courses === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'corpus' as BulkDeleteScope,
+                          label: 'Eliminar todo el corpus',
+                          desc: 'Vacía chats, PDFs, audios, hilos y reporte',
+                          disabled:
+                            counts.chats === 0 &&
+                            counts.pdfs === 0 &&
+                            counts.audios === 0 &&
+                            counts.threads === 0 &&
+                            counts.courses === 0,
+                          danger: true,
+                        },
+                      ]
+                    ).map((item) => {
+                      const isConfirming = confirmBulkScope === item.scope;
+                      const isBusy = bulkDeletingScope === item.scope;
+                      return (
+                        <div
+                          key={item.scope}
+                          className={`flex flex-col justify-between gap-2.5 rounded-md border p-3 ${
+                            item.danger
+                              ? 'border-[#FECACA] bg-[#FEF2F2]/60 dark:border-red-500/30 dark:bg-red-950/20'
+                              : 'border-[#E2E8F0] bg-white dark:border-slate-700 dark:bg-slate-950'
+                          }`}
+                        >
+                          <div>
+                            <div
+                              className={`text-xs font-semibold ${
+                                item.danger
+                                  ? 'text-[#B91C1C] dark:text-red-300'
+                                  : 'text-[#0F172A] dark:text-slate-100'
+                              }`}
+                            >
+                              {item.label}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#64748B] tabular-nums dark:text-slate-400">
+                              {item.desc}
+                            </div>
+                          </div>
+
+                          {!isConfirming ? (
+                            <button
+                              type="button"
+                              disabled={item.disabled || bulkDeletingScope !== null}
+                              onClick={() => setConfirmBulkScope(item.scope)}
+                              className={`inline-flex w-fit items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                                item.danger
+                                  ? 'border-[#FCA5A5] bg-white text-[#DC2626] hover:bg-[#FEF2F2] dark:border-red-500/40 dark:bg-slate-950 dark:text-red-400 dark:hover:bg-red-950/40'
+                                  : 'border-[#CBD5E1] bg-white text-[#334155] hover:border-[#FCA5A5] hover:text-[#DC2626] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-red-500/40 dark:hover:text-red-400'
+                              }`}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>Eliminar</span>
+                            </button>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={bulkDeletingScope !== null}
+                                onClick={async () => {
+                                  clearFeedback();
+                                  setBulkDeletingScope(item.scope);
+                                  try {
+                                    await onBulkDeleteScope(item.scope);
+                                    setSuccessMsg(`Limpieza completada: ${item.label.toLowerCase()}.`);
+                                    setConfirmBulkScope(null);
+                                  } catch (err) {
+                                    setErrorMsg(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'No se pudo completar la limpieza.'
+                                    );
+                                  } finally {
+                                    setBulkDeletingScope(null);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#DC2626] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#B91C1C] disabled:opacity-60"
+                              >
+                                {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+                                <span>Confirmar</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setConfirmBulkScope(null)}
+                                className="rounded-md border border-[#CBD5E1] px-2.5 py-1 text-[11px] text-[#475569] dark:border-slate-700 dark:text-slate-300"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4 dark:border-slate-800">
                 {!confirmWipeCloud ? (
                   <button
@@ -1574,43 +1750,129 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div>
                     <div className="flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
                       <Database className="h-4 w-4 text-[#2563EB] dark:text-blue-400" />
-                      <span>Detalles Técnicos (V2.0.0)</span>
+                      <span>Caché, Sincronización y Versión (v{APP_VERSION})</span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
-                      Estado de conectividad y conteo de elementos almacenados en tu espacio.
+                      Estado de conectividad, cola offline idempotente y versión de compilación.
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={checkingHealth}
-                    onClick={() => void onPingServer()}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
-                  >
-                    {checkingHealth ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400" />
-                    ) : (
-                      <RefreshCw className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onSyncOutboxNow && (
+                      <button
+                        type="button"
+                        disabled={syncingOutbox || pendingOutboxCount === 0}
+                        onClick={() => void onSyncOutboxNow()}
+                        className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
+                      >
+                        {syncingOutbox ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400" />
+                        ) : (
+                          <Upload className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
+                        )}
+                        <span>
+                          Sincronizar ahora
+                          {pendingOutboxCount > 0 ? ` (${pendingOutboxCount})` : ''}
+                        </span>
+                      </button>
                     )}
-                    <span>Reconectar / Verificar servidor</span>
-                  </button>
+
+                    {appUpdate?.updateAvailable && onApplyUpdate ? (
+                      <button
+                        type="button"
+                        disabled={appUpdate.applyingUpdate}
+                        onClick={onApplyUpdate}
+                        className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                      >
+                        {appUpdate.applyingUpdate ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                        <span>Actualizar ahora</span>
+                      </button>
+                    ) : (
+                      onCheckForUpdate && (
+                        <button
+                          type="button"
+                          disabled={Boolean(appUpdate?.checkingUpdate)}
+                          onClick={() => void onCheckForUpdate()}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
+                        >
+                          {appUpdate?.checkingUpdate ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
+                          )}
+                          <span>Verificar actualización</span>
+                        </button>
+                      )
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={checkingHealth}
+                      onClick={() => void onPingServer()}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
+                    >
+                      {checkingHealth ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
+                      )}
+                      <span>Reconectar servidor</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3 font-mono text-[11px] tabular-nums sm:grid-cols-3">
                   <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
-                    <div className="text-[#64748B] dark:text-slate-400">Servidor</div>
+                    <div className="text-[#64748B] dark:text-slate-400">Estado</div>
                     <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
-                      {serverOnline
+                      {connectionMode === 'connected'
                         ? healthStatus?.latencyMs
-                          ? `En línea · ${healthStatus.latencyMs} ms`
-                          : 'En línea'
-                        : 'Desconectado'}
+                          ? `Conectado · ${healthStatus.latencyMs} ms`
+                          : 'Conectado'
+                        : connectionMode === 'waking'
+                          ? 'Despertando...'
+                          : connectionMode === 'offline'
+                            ? 'Sin conexión'
+                            : serverOnline
+                              ? 'En caché (Sin DB)'
+                              : 'En caché'}
                     </div>
                   </div>
                   <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
-                    <div className="text-[#64748B] dark:text-slate-400">MongoDB</div>
+                    <div className="text-[#64748B] dark:text-slate-400">Cambios pendientes</div>
                     <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
-                      {dbConnected ? 'Conectado' : 'Sin conexión'}
+                      {pendingOutboxCount} en cola
+                    </div>
+                  </div>
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="text-[#64748B] dark:text-slate-400">Última sincronización</div>
+                    <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      {lastSyncedAt
+                        ? new Date(lastSyncedAt).toLocaleString('es-VE', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : 'Sin registrar'}
+                    </div>
+                  </div>
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="text-[#64748B] dark:text-slate-400">Build local / esquema</div>
+                    <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      {formatShortBuildId(APP_BUILD_ID)} · IDB v{CACHE_SCHEMA_VERSION}
+                    </div>
+                  </div>
+                  <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="text-[#64748B] dark:text-slate-400">Build servidor</div>
+                    <div className="mt-0.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                      {healthStatus?.buildId
+                        ? formatShortBuildId(healthStatus.buildId)
+                        : 'Sin datos'}
                     </div>
                   </div>
                   <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 dark:border-slate-700 dark:bg-slate-950">

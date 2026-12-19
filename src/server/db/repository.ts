@@ -35,6 +35,7 @@ export interface UserPreferences {
   autoConnectServer: boolean;
   compactMode: boolean;
   displayName: string;
+  courseNicknames?: Record<string, string>;
 }
 
 export interface UserConfigDocument {
@@ -106,6 +107,7 @@ export interface WorkspaceHydrationPayload {
   threads: AskChatThread[];
   reportState: AcademicReportState;
   completionMap: Record<string, CompletionStatus>;
+  completionUpdatedAt?: Record<string, string>;
   pendingRegeneration: boolean;
   moodle: MoodleSnapshotPayload;
   activeReportJob?: ReportJobSummary | null;
@@ -138,6 +140,7 @@ interface ReportWrapperDocument {
 interface CompletionMapDocument {
   userId: string;
   completionMap: Record<string, CompletionStatus>;
+  completionUpdatedAt?: Record<string, string>;
   updatedAt: string;
 }
 
@@ -229,6 +232,10 @@ export function buildPublicConfigSummary(doc: UserConfigDocument): PublicUserCon
       autoConnectServer: Boolean(doc.preferences?.autoConnectServer ?? true),
       compactMode: Boolean(doc.preferences?.compactMode ?? false),
       displayName: String(doc.preferences?.displayName || ''),
+      courseNicknames:
+        doc.preferences?.courseNicknames && typeof doc.preferences.courseNicknames === 'object'
+          ? doc.preferences.courseNicknames
+          : {},
     },
   };
 }
@@ -287,6 +294,21 @@ export async function updateUserPreferences(
   const current = await getOrCreateUserConfig(uid);
   const db = requireDb();
 
+  let nextNicknames: Record<string, string> =
+    current.preferences.courseNicknames && typeof current.preferences.courseNicknames === 'object'
+      ? { ...current.preferences.courseNicknames }
+      : {};
+  if (input.courseNicknames && typeof input.courseNicknames === 'object') {
+    nextNicknames = {};
+    for (const [k, v] of Object.entries(input.courseNicknames)) {
+      const cleanKey = String(k || '').trim().slice(0, 80);
+      const cleanVal = String(v || '').trim().slice(0, 48);
+      if (cleanKey && cleanVal) {
+        nextNicknames[cleanKey] = cleanVal;
+      }
+    }
+  }
+
   const nextPreferences: UserPreferences = {
     autoConnectServer:
       typeof input.autoConnectServer === 'boolean'
@@ -300,6 +322,7 @@ export async function updateUserPreferences(
       typeof input.displayName === 'string'
         ? input.displayName.trim().slice(0, 80)
         : current.preferences.displayName,
+    courseNicknames: nextNicknames,
   };
 
   const now = new Date().toISOString();
@@ -998,21 +1021,68 @@ export async function deleteUserPdf(rawUid: string, id: string): Promise<void> {
 
 export async function saveUserCompletionMap(
   rawUid: string,
-  completionMap: Record<string, CompletionStatus>
-): Promise<void> {
+  completionMap: Record<string, CompletionStatus>,
+  incomingUpdatedAt?: Record<string, string>
+): Promise<{
+  completionMap: Record<string, CompletionStatus>;
+  completionUpdatedAt: Record<string, string>;
+}> {
   const uid = assertCleanUid(rawUid);
   const db = requireDb();
-  await db.collection<CompletionMapDocument>('completion_maps').updateOne(
+  const col = db.collection<CompletionMapDocument>('completion_maps');
+  const nowIso = new Date().toISOString();
+
+  if (!incomingUpdatedAt || Object.keys(incomingUpdatedAt).length === 0) {
+    const fallbackTimes: Record<string, string> = {};
+    for (const key of Object.keys(completionMap)) {
+      fallbackTimes[key] = nowIso;
+    }
+    await col.updateOne(
+      { userId: uid },
+      {
+        $set: {
+          userId: uid,
+          completionMap,
+          completionUpdatedAt: fallbackTimes,
+          updatedAt: nowIso,
+        },
+      },
+      { upsert: true }
+    );
+    return { completionMap, completionUpdatedAt: fallbackTimes };
+  }
+
+  const existingDoc = await col.findOne({ userId: uid });
+  const mergedMap: Record<string, CompletionStatus> = {
+    ...(existingDoc?.completionMap || {}),
+  };
+  const mergedTimes: Record<string, string> = {
+    ...(existingDoc?.completionUpdatedAt || {}),
+  };
+
+  for (const [id, status] of Object.entries(completionMap)) {
+    const incomingTs = incomingUpdatedAt[id] || nowIso;
+    const existingTs = mergedTimes[id] || '';
+    if (!existingTs || incomingTs >= existingTs) {
+      mergedMap[id] = status;
+      mergedTimes[id] = incomingTs;
+    }
+  }
+
+  await col.updateOne(
     { userId: uid },
     {
       $set: {
         userId: uid,
-        completionMap,
-        updatedAt: new Date().toISOString(),
+        completionMap: mergedMap,
+        completionUpdatedAt: mergedTimes,
+        updatedAt: nowIso,
       },
     },
     { upsert: true }
   );
+
+  return { completionMap: mergedMap, completionUpdatedAt: mergedTimes };
 }
 
 export async function upsertUserThread(
@@ -1120,6 +1190,7 @@ export async function hydrateUserWorkspace(
     threads: threads as AskChatThread[],
     reportState: reportDoc?.reportState || createEmptyReportState(),
     completionMap: completionDoc?.completionMap || {},
+    completionUpdatedAt: completionDoc?.completionUpdatedAt || {},
     pendingRegeneration: Boolean(reportDoc?.pendingRegeneration),
     moodle,
     activeReportJob,
@@ -1155,6 +1226,107 @@ export async function deleteAllUserMediaAndCorpus(rawUid: string): Promise<numbe
   ]);
 
   return mediaFiles.length;
+}
+
+export type BulkDeleteScope =
+  | 'chats'
+  | 'audios'
+  | 'pdfs'
+  | 'threads'
+  | 'report'
+  | 'corpus';
+
+export async function bulkDeleteUserScope(
+  rawUid: string,
+  scope: BulkDeleteScope
+): Promise<{ scope: BulkDeleteScope; deletedRecords: number; deletedFiles: number }> {
+  const uid = assertCleanUid(rawUid);
+  const db = requireDb();
+  const bucket = getGridFsBucket();
+
+  if (scope === 'corpus') {
+    const [chatRes, audioRes, pdfRes, threadRes, reportRes, jobRes, compRes] = await Promise.all([
+      db.collection('chats').deleteMany({ userId: uid }),
+      db.collection('audios').deleteMany({ userId: uid }),
+      db.collection('pdfs').deleteMany({ userId: uid }),
+      db.collection('threads').deleteMany({ userId: uid }),
+      db.collection('reports').deleteMany({ userId: uid }),
+      db.collection('report_jobs').deleteMany({ userId: uid }),
+      db.collection('completion_maps').deleteMany({ userId: uid }),
+    ]);
+    const mediaFiles = await db
+      .collection('media.files')
+      .find({ 'metadata.userId': uid }, { projection: { _id: 1 } })
+      .toArray();
+    for (const file of mediaFiles) {
+      try {
+        await bucket.delete(file._id);
+      } catch {
+        // continue
+      }
+    }
+    return {
+      scope,
+      deletedRecords:
+        (chatRes.deletedCount || 0) +
+        (audioRes.deletedCount || 0) +
+        (pdfRes.deletedCount || 0) +
+        (threadRes.deletedCount || 0) +
+        (reportRes.deletedCount || 0) +
+        (jobRes.deletedCount || 0) +
+        (compRes.deletedCount || 0),
+      deletedFiles: mediaFiles.length,
+    };
+  }
+
+  if (scope === 'chats') {
+    const res = await db.collection('chats').deleteMany({ userId: uid });
+    await setUserPendingRegeneration(uid, true).catch(() => undefined);
+    return { scope, deletedRecords: res.deletedCount || 0, deletedFiles: 0 };
+  }
+
+  if (scope === 'threads') {
+    const res = await db.collection('threads').deleteMany({ userId: uid });
+    return { scope, deletedRecords: res.deletedCount || 0, deletedFiles: 0 };
+  }
+
+  if (scope === 'report') {
+    const [repRes, jobRes, compRes] = await Promise.all([
+      db.collection('reports').deleteMany({ userId: uid }),
+      db.collection('report_jobs').deleteMany({ userId: uid }),
+      db.collection('completion_maps').deleteMany({ userId: uid }),
+    ]);
+    return {
+      scope,
+      deletedRecords:
+        (repRes.deletedCount || 0) +
+        (jobRes.deletedCount || 0) +
+        (compRes.deletedCount || 0),
+      deletedFiles: 0,
+    };
+  }
+
+  // scope === 'audios' or 'pdfs': delete collection docs + their associated GridFS files
+  const colName = scope === 'audios' ? 'audios' : 'pdfs';
+  const docs = await db
+    .collection(colName)
+    .find({ userId: uid }, { projection: { gridFsFileId: 1 } })
+    .toArray();
+  let deletedFiles = 0;
+  for (const doc of docs) {
+    const fid = typeof doc.gridFsFileId === 'string' ? doc.gridFsFileId.trim() : '';
+    if (fid && ObjectId.isValid(fid)) {
+      try {
+        await bucket.delete(new ObjectId(fid));
+        deletedFiles += 1;
+      } catch {
+        // continue
+      }
+    }
+  }
+  const delRes = await db.collection(colName).deleteMany({ userId: uid });
+  await setUserPendingRegeneration(uid, true).catch(() => undefined);
+  return { scope, deletedRecords: delRes.deletedCount || 0, deletedFiles };
 }
 
 export async function deleteAllUserData(rawUid: string): Promise<{ deletedFiles: number }> {

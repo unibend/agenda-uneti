@@ -5,6 +5,7 @@ import express from 'express';
 import helmet from 'helmet';
 import multer from 'multer';
 import { ObjectId } from 'mongodb';
+import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AcademicReportState,
@@ -37,7 +38,9 @@ import {
   isDbConnected,
   pingDb,
 } from './src/server/db/mongo.ts';
+import { runIdempotentMutation } from './src/server/db/idempotency.ts';
 import {
+  bulkDeleteUserScope,
   clearMoodleConnection,
   deleteAllUserData,
   deleteUserAudio,
@@ -58,6 +61,7 @@ import {
   upsertUserChat,
   upsertUserPdf,
   upsertUserThread,
+  type BulkDeleteScope,
   type UpdateAiSettingsInput,
   type UserPreferences,
 } from './src/server/db/repository.ts';
@@ -191,19 +195,59 @@ async function startServer() {
         return callback(null, true);
       },
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'Range'],
-      exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'Range', 'X-Idempotency-Key'],
+      exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length', 'X-Idempotent-Replay'],
     })
   );
 
   app.use(express.json({ limit: '45mb' }));
 
+  const resolveServerBuildMeta = (): {
+    version: string;
+    buildId: string;
+    cacheSchemaVersion: number;
+  } => {
+    const envBuildId =
+      process.env.APP_BUILD_ID?.trim() ||
+      process.env.RENDER_GIT_COMMIT?.trim().slice(0, 12) ||
+      '';
+    if (process.env.NODE_ENV === 'production') {
+      try {
+        const metaPath = path.resolve(ROOT_DIR, 'dist', 'build-meta.json');
+        if (fs.existsSync(metaPath)) {
+          const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+            version?: string;
+            buildId?: string;
+            cacheSchemaVersion?: number;
+          };
+          return {
+            version: parsed.version || '2.0.0',
+            buildId: parsed.buildId || envBuildId || 'prod-unknown',
+            cacheSchemaVersion:
+              typeof parsed.cacheSchemaVersion === 'number' ? parsed.cacheSchemaVersion : 2,
+          };
+        }
+      } catch {
+        // fall through to env / default
+      }
+    }
+    return {
+      version: '2.0.0',
+      buildId: envBuildId || 'dev-local',
+      cacheSchemaVersion: 2,
+    };
+  };
+
   // Public health endpoint used by Render & top-bar server status indicator
   app.get('/api/health', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     const dbStatus = await pingDb();
+    const buildMeta = resolveServerBuildMeta();
     return res.json({
       ok: true,
-      version: '2.0.0',
+      version: buildMeta.version,
+      buildId: buildMeta.buildId,
+      cacheSchemaVersion: buildMeta.cacheSchemaVersion,
       dbConnected: dbStatus.connected,
       dbConfigured: dbStatus.configured,
       dbError: dbStatus.error,
@@ -494,8 +538,15 @@ async function startServer() {
       if (!chat || !chat.id) {
         return res.status(400).json({ error: 'Registro de chat inválido.' });
       }
-      const saved = await upsertUserChat(req.authUser!.uid, chat);
-      return res.json({ chat: saved });
+      const idempKey = req.header('X-Idempotency-Key');
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: idempKey,
+        action: `chat:upsert:${chat.id}`,
+        execute: async () => ({ chat: await upsertUserChat(req.authUser!.uid, chat) }),
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
     } catch (error) {
       return handleServerError(res, error, 'No se pudo guardar el chat en MongoDB.');
     }
@@ -503,8 +554,18 @@ async function startServer() {
 
   app.delete('/api/data/chats/:id', requireFirebaseAuth, async (req, res) => {
     try {
-      await deleteUserChat(req.authUser!.uid, String(req.params.id || ''));
-      return res.json({ ok: true });
+      const targetId = String(req.params.id || '');
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: req.header('X-Idempotency-Key'),
+        action: `chat:delete:${targetId}`,
+        execute: async () => {
+          await deleteUserChat(req.authUser!.uid, targetId);
+          return { ok: true };
+        },
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
     } catch (error) {
       return handleServerError(res, error, 'No se pudo eliminar el chat.');
     }
@@ -516,8 +577,14 @@ async function startServer() {
       if (!audio || !audio.id) {
         return res.status(400).json({ error: 'Registro de audio inválido.' });
       }
-      const saved = await upsertUserAudio(req.authUser!.uid, audio);
-      return res.json({ audio: saved });
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: req.header('X-Idempotency-Key'),
+        action: `audio:upsert:${audio.id}`,
+        execute: async () => ({ audio: await upsertUserAudio(req.authUser!.uid, audio) }),
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
     } catch (error) {
       return handleServerError(res, error, 'No se pudo guardar el audio en MongoDB.');
     }
@@ -525,8 +592,18 @@ async function startServer() {
 
   app.delete('/api/data/audios/:id', requireFirebaseAuth, async (req, res) => {
     try {
-      await deleteUserAudio(req.authUser!.uid, String(req.params.id || ''));
-      return res.json({ ok: true });
+      const targetId = String(req.params.id || '');
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: req.header('X-Idempotency-Key'),
+        action: `audio:delete:${targetId}`,
+        execute: async () => {
+          await deleteUserAudio(req.authUser!.uid, targetId);
+          return { ok: true };
+        },
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
     } catch (error) {
       return handleServerError(res, error, 'No se pudo eliminar el audio.');
     }
@@ -538,8 +615,14 @@ async function startServer() {
       if (!pdf || !pdf.id) {
         return res.status(400).json({ error: 'Registro de PDF inválido.' });
       }
-      const saved = await upsertUserPdf(req.authUser!.uid, pdf);
-      return res.json({ pdf: saved });
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: req.header('X-Idempotency-Key'),
+        action: `pdf:upsert:${pdf.id}`,
+        execute: async () => ({ pdf: await upsertUserPdf(req.authUser!.uid, pdf) }),
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
     } catch (error) {
       return handleServerError(res, error, 'No se pudo guardar el PDF en MongoDB.');
     }
@@ -547,8 +630,18 @@ async function startServer() {
 
   app.delete('/api/data/pdfs/:id', requireFirebaseAuth, async (req, res) => {
     try {
-      await deleteUserPdf(req.authUser!.uid, String(req.params.id || ''));
-      return res.json({ ok: true });
+      const targetId = String(req.params.id || '');
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: req.header('X-Idempotency-Key'),
+        action: `pdf:delete:${targetId}`,
+        execute: async () => {
+          await deleteUserPdf(req.authUser!.uid, targetId);
+          return { ok: true };
+        },
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
     } catch (error) {
       return handleServerError(res, error, 'No se pudo eliminar el PDF.');
     }
@@ -560,11 +653,32 @@ async function startServer() {
         string,
         CompletionStatus
       >;
+      const completionUpdatedAt =
+        req.body && typeof req.body === 'object' && req.body.completionUpdatedAt
+          ? (req.body.completionUpdatedAt as Record<string, string>)
+          : undefined;
       if (!completionMap || typeof completionMap !== 'object') {
         return res.status(400).json({ error: 'Mapa de progreso inválido.' });
       }
-      await saveUserCompletionMap(req.authUser!.uid, completionMap);
-      return res.json({ ok: true });
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: req.header('X-Idempotency-Key'),
+        action: 'completion:merge',
+        execute: async () => {
+          const merged = await saveUserCompletionMap(
+            req.authUser!.uid,
+            completionMap,
+            completionUpdatedAt
+          );
+          return {
+            ok: true,
+            completionMap: merged.completionMap,
+            completionUpdatedAt: merged.completionUpdatedAt,
+          };
+        },
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
     } catch (error) {
       return handleServerError(res, error, 'No se pudo guardar el estado de entregas.');
     }
@@ -576,8 +690,14 @@ async function startServer() {
       if (!thread || !thread.id) {
         return res.status(400).json({ error: 'Hilo de conversación inválido.' });
       }
-      const saved = await upsertUserThread(req.authUser!.uid, thread);
-      return res.json({ thread: saved });
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: req.header('X-Idempotency-Key'),
+        action: `thread:upsert:${thread.id}`,
+        execute: async () => ({ thread: await upsertUserThread(req.authUser!.uid, thread) }),
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
     } catch (error) {
       return handleServerError(res, error, 'No se pudo guardar el hilo en MongoDB.');
     }
@@ -585,10 +705,51 @@ async function startServer() {
 
   app.delete('/api/data/threads/:id', requireFirebaseAuth, async (req, res) => {
     try {
-      await deleteUserThread(req.authUser!.uid, String(req.params.id || ''));
-      return res.json({ ok: true });
+      const targetId = String(req.params.id || '');
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: req.header('X-Idempotency-Key'),
+        action: `thread:delete:${targetId}`,
+        execute: async () => {
+          await deleteUserThread(req.authUser!.uid, targetId);
+          return { ok: true };
+        },
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
     } catch (error) {
       return handleServerError(res, error, 'No se pudo eliminar el hilo.');
+    }
+  });
+
+  app.delete('/api/data/bulk/:scope', requireFirebaseAuth, async (req, res) => {
+    try {
+      const rawScope = String(req.params.scope || '').trim().toLowerCase();
+      const allowedScopes: BulkDeleteScope[] = [
+        'chats',
+        'audios',
+        'pdfs',
+        'threads',
+        'report',
+        'corpus',
+      ];
+      if (!allowedScopes.includes(rawScope as BulkDeleteScope)) {
+        return res.status(400).json({ error: 'Categoría de limpieza masiva inválida.' });
+      }
+      const scope = rawScope as BulkDeleteScope;
+      const { result, replayed } = await runIdempotentMutation({
+        uid: req.authUser!.uid,
+        key: req.header('X-Idempotency-Key'),
+        action: `bulk:delete:${scope}`,
+        execute: async () => ({
+          ok: true,
+          ...(await bulkDeleteUserScope(req.authUser!.uid, scope)),
+        }),
+      });
+      if (replayed) res.setHeader('X-Idempotent-Replay', '1');
+      return res.json(result);
+    } catch (error) {
+      return handleServerError(res, error, 'No se pudo completar la limpieza masiva.');
     }
   });
 
@@ -1350,6 +1511,7 @@ Reglas obligatorias:
             normalized.endsWith('/index.html') ||
             normalized.endsWith('/sw.js') ||
             normalized.endsWith('/manifest.webmanifest') ||
+            normalized.endsWith('/build-meta.json') ||
             /\/workbox-[^/]+\.js$/.test(normalized)
           ) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');

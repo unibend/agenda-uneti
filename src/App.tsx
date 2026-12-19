@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { useTheme } from './hooks/useTheme';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { AskCorpusView } from './components/AskCorpusView';
 import { AudioTranscriberView } from './components/AudioTranscriberView';
 import { ChatAnalyzerView } from './components/ChatAnalyzerView';
@@ -35,10 +36,18 @@ import { OnboardingGuide } from './components/OnboardingGuide';
 import { PdfDocumentsView } from './components/PdfDocumentsView';
 import { OfflineIndicator, PWAInstallBanner } from './components/PWAInstallUI';
 import { SettingsView } from './components/SettingsView';
-import { INITIAL_REPORT_STATE, REPORT_REFERENCE_DATE } from './data/academicReportData';
 import {
+  INITIAL_REPORT_STATE,
+  REPORT_REFERENCE_DATE,
+  createEmptyReportState,
+} from './data/academicReportData';
+import {
+  clearOutboxForEntities,
+  clearStoreRecords,
   deleteRecord,
+  enqueueOutboxMutation,
   exportFullBackupZip,
+  getOutboxCount,
   initializeAndHydrateDatabase,
   inspectBackupArchive,
   putRecord,
@@ -47,9 +56,12 @@ import {
   setMetaValue,
   syncLocalCacheFromRemote,
   type BackupPreviewInfo,
+  type OutboxEntity,
 } from './db/indexedDb';
 import {
+  bulkDeleteRemoteScope,
   deleteRemoteAudio,
+  deleteRemoteChat,
   deleteRemotePdf,
   deleteRemoteThread,
   exportBackupRemote,
@@ -63,11 +75,28 @@ import {
   saveRemoteCompletionMap,
   saveRemotePdf,
   saveRemoteThread,
+  saveUserPreferences,
   startReportRegenerationJob,
   type BackupImportMode,
+  type BulkDeleteScope,
   type PublicUserConfigSummary,
   type ServerHealthStatus,
 } from './lib/apiClient';
+import {
+  APP_BUILD_ID,
+  APP_VERSION,
+  formatShortBuildId,
+} from './lib/appVersion';
+import {
+  applyAppUpdate,
+  checkForAppUpdate,
+  getAppUpdateState,
+  notifyServerBuildId,
+  subscribeAppUpdate,
+  type AppUpdateState,
+} from './lib/appUpdater';
+import { getCourseDisplayName } from './lib/courseDisplay';
+import { flushOutboxMutations, subscribeOutboxUpdates } from './lib/syncEngine';
 import {
   initFirebaseClient,
   onAuthStateChange,
@@ -119,6 +148,7 @@ const VIEW_TITLE: Record<ActiveTab, string> = {
 
 export default function App() {
   const { theme, toggleTheme } = useTheme();
+  const isOnline = useOnlineStatus();
   const [authLoading, setAuthLoading] = useState(true);
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -130,6 +160,13 @@ export default function App() {
 
   const [healthStatus, setHealthStatus] = useState<ServerHealthStatus | null>(null);
   const [checkingHealth, setCheckingHealth] = useState(false);
+  const [wakingServer, setWakingServer] = useState(false);
+  const [lastHealthCheckAt, setLastHealthCheckAt] = useState<string | null>(null);
+  const lastHealthCheckMsRef = useRef<number>(0);
+  const healthProbeInFlightRef = useRef(false);
+
+  const [appUpdate, setAppUpdate] = useState<AppUpdateState>(() => getAppUpdateState());
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('deadlines');
   const [selectedCourseId, setSelectedCourseId] = useState<CourseId>('');
@@ -148,8 +185,13 @@ export default function App() {
   const [pdfs, setPdfs] = useState<StoredPdfRecord[]>([]);
   const [reportState, setReportState] = useState<AcademicReportState>(INITIAL_REPORT_STATE);
   const [completionMap, setCompletionMap] = useState<Record<string, CompletionStatus>>({});
+  const [completionUpdatedAt, setCompletionUpdatedAt] = useState<Record<string, string>>({});
+  const completionUpdatedAtRef = useRef<Record<string, string>>({});
   const [chatThreads, setChatThreads] = useState<AskChatThread[]>([]);
   const [pendingRegeneration, setPendingRegeneration] = useState(false);
+  const [pendingOutboxCount, setPendingOutboxCount] = useState(0);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [syncingOutbox, setSyncingOutbox] = useState(false);
 
   const [startingRegen, setStartingRegen] = useState(false);
   const [activeReportJob, setActiveReportJob] = useState<ReportJobSummary | null>(null);
@@ -172,29 +214,148 @@ export default function App() {
         (activeReportJob.status === 'queued' || activeReportJob.status === 'running')
     );
 
-  const handlePingServer = useCallback(async () => {
-    setCheckingHealth(true);
+  const createClientMutationId = () =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `mut-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+  useEffect(() => {
+    completionUpdatedAtRef.current = completionUpdatedAt;
+  }, [completionUpdatedAt]);
+
+  useEffect(() => {
+    return subscribeAppUpdate((next) => {
+      setAppUpdate(next);
+    });
+  }, []);
+
+  const authUidRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    authUidRef.current = authUser?.uid;
+  }, [authUser]);
+
+  const flushOutboxForUser = useCallback(async (uid: string, notify = false) => {
+    if (!uid || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+    setSyncingOutbox(true);
     try {
-      const status = await pingHealth();
-      setHealthStatus(status);
-      if (typeof status.hostGeminiFallbackEnabled === 'boolean') {
-        setHostGeminiFallbackEnabled(status.hostGeminiFallbackEnabled);
+      const result = await flushOutboxMutations(uid);
+      setPendingOutboxCount(result.remaining);
+      if (result.flushed > 0) {
+        setLastSyncedAt(new Date().toISOString());
+        if (notify) {
+          setBannerNotice(
+            result.flushed === 1
+              ? '1 cambio pendiente se sincronizó con el servidor.'
+              : `${result.flushed} cambios pendientes se sincronizaron con el servidor.`
+          );
+        }
       }
-    } catch {
-      setHealthStatus({
-        ok: false,
-        version: '2.0.0',
-        dbConnected: false,
-        dbConfigured: false,
-        dbError: 'Sin respuesta del servidor.',
-        firebaseConfigured: false,
-        encryptionConfigured: false,
-        timestamp: new Date().toISOString(),
-      });
     } finally {
-      setCheckingHealth(false);
+      setSyncingOutbox(false);
     }
   }, []);
+
+  const handlePingServer = useCallback(
+    async (options?: { silent?: boolean; wakeMode?: boolean }) => {
+      if (healthProbeInFlightRef.current) return;
+      const silent = Boolean(options?.silent);
+      const wakeMode = Boolean(options?.wakeMode);
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        const ts = new Date().toISOString();
+        setLastHealthCheckAt(ts);
+        lastHealthCheckMsRef.current = Date.now();
+        setHealthStatus({
+          ok: false,
+          version: APP_VERSION,
+          dbConnected: false,
+          dbConfigured: false,
+          dbError: 'Dispositivo sin conexión a internet.',
+          firebaseConfigured: false,
+          encryptionConfigured: false,
+          timestamp: ts,
+        });
+        setWakingServer(false);
+        return;
+      }
+
+      healthProbeInFlightRef.current = true;
+      if (!silent) setCheckingHealth(true);
+      if (wakeMode) setWakingServer(true);
+
+      const timeouts = wakeMode ? [10_000, 12_000, 14_000] : [8_000];
+      let succeeded = false;
+      let lastErrMsg = 'Sin respuesta del servidor.';
+      let lastTimedOut = false;
+
+      try {
+        for (let i = 0; i < timeouts.length; i++) {
+          try {
+            const status = await pingHealth({ timeoutMs: timeouts[i] });
+            const ts = new Date().toISOString();
+            setHealthStatus(status);
+            setLastHealthCheckAt(ts);
+            lastHealthCheckMsRef.current = Date.now();
+            if (typeof status.hostGeminiFallbackEnabled === 'boolean') {
+              setHostGeminiFallbackEnabled(status.hostGeminiFallbackEnabled);
+            }
+            if (status.buildId) {
+              notifyServerBuildId(status.buildId);
+            }
+            succeeded = true;
+
+            if (status.dbConnected && authUidRef.current) {
+              void flushOutboxForUser(authUidRef.current, !silent);
+            }
+            break;
+          } catch (err) {
+            lastErrMsg =
+              err instanceof Error ? err.message : 'Sin respuesta del servidor.';
+            lastTimedOut = Boolean((err as { isTimeout?: boolean })?.isTimeout);
+            if (i < timeouts.length - 1) {
+              if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 2000));
+            }
+          }
+        }
+
+        if (!succeeded) {
+          const ts = new Date().toISOString();
+          setLastHealthCheckAt(ts);
+          lastHealthCheckMsRef.current = Date.now();
+          setHealthStatus({
+            ok: false,
+            version: APP_VERSION,
+            dbConnected: false,
+            dbConfigured: false,
+            dbError: lastErrMsg,
+            firebaseConfigured: false,
+            encryptionConfigured: false,
+            timestamp: ts,
+            isTimeout: lastTimedOut,
+          });
+        }
+      } finally {
+        healthProbeInFlightRef.current = false;
+        if (!silent) setCheckingHealth(false);
+        if (wakeMode) setWakingServer(false);
+      }
+    },
+    [flushOutboxForUser]
+  );
+
+  const handleManualPingServer = useCallback(async () => {
+    const currentlyHealthy = Boolean(healthStatus?.ok && healthStatus.dbConnected);
+    await handlePingServer({
+      silent: false,
+      wakeMode: !currentlyHealthy,
+    });
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      void checkForAppUpdate();
+    }
+  }, [handlePingServer, healthStatus]);
 
   const handleAuthMethodsChanged = useCallback(
     (next: { providers: string[]; emailVerified: boolean }) => {
@@ -215,7 +376,7 @@ export default function App() {
       shouldAutoPing = true;
     }
     if (shouldAutoPing) {
-      void handlePingServer();
+      void handlePingServer({ silent: false, wakeMode: false });
     }
 
     initFirebaseClient()
@@ -246,6 +407,71 @@ export default function App() {
     };
   }, [handlePingServer]);
 
+  // Automatic health heartbeat (every 60s while visible) + focus/visibility/online checks
+  useEffect(() => {
+    const HEALTH_POLL_INTERVAL_MS = 60_000;
+    const FOCUS_THROTTLE_MS = 5_000;
+
+    const triggerFocusCheck = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (Date.now() - lastHealthCheckMsRef.current < FOCUS_THROTTLE_MS) return;
+      void handlePingServer({ silent: true, wakeMode: false });
+      void checkForAppUpdate();
+    };
+
+    const handleOnline = () => {
+      void handlePingServer({ silent: false, wakeMode: true });
+      void checkForAppUpdate();
+    };
+
+    const handleOffline = () => {
+      const ts = new Date().toISOString();
+      setLastHealthCheckAt(ts);
+      setWakingServer(false);
+      setHealthStatus((prev) => ({
+        ok: false,
+        version: prev?.version || APP_VERSION,
+        buildId: prev?.buildId,
+        cacheSchemaVersion: prev?.cacheSchemaVersion,
+        dbConnected: false,
+        dbConfigured: prev?.dbConfigured ?? false,
+        dbError: 'Dispositivo sin conexión a internet.',
+        firebaseConfigured: prev?.firebaseConfigured ?? false,
+        encryptionConfigured: prev?.encryptionConfigured ?? false,
+        timestamp: ts,
+      }));
+    };
+
+    const intervalId = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void handlePingServer({ silent: true, wakeMode: false });
+    }, HEALTH_POLL_INTERVAL_MS);
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', triggerFocusCheck);
+    document.addEventListener('visibilitychange', triggerFocusCheck);
+
+    return () => {
+      clearInterval(intervalId);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', triggerFocusCheck);
+      document.removeEventListener('visibilitychange', triggerFocusCheck);
+    };
+  }, [handlePingServer]);
+
+  // Keep pending outbox badge synced across tabs
+  useEffect(() => {
+    const uid = authUser?.uid;
+    if (!uid) return;
+    return subscribeOutboxUpdates(uid, (remaining) => {
+      setPendingOutboxCount(remaining);
+    });
+  }, [authUser?.uid]);
+
   const hydrateForUser = useCallback(async (uid: string) => {
     setHydrated(false);
     setBannerError(null);
@@ -256,8 +482,12 @@ export default function App() {
       setPdfs(localData.pdfs);
       setReportState(localData.reportState);
       setCompletionMap(localData.completionMap);
+      setCompletionUpdatedAt(localData.completionUpdatedAt || {});
+      completionUpdatedAtRef.current = localData.completionUpdatedAt || {};
       setChatThreads(localData.chatThreads);
       setPendingRegeneration(localData.pendingRegeneration);
+      setPendingOutboxCount(localData.pendingOutboxCount || 0);
+      setLastSyncedAt(localData.lastSyncedAt || null);
       setUserConfig(localData.userConfig || null);
       setMoodleSnapshot(localData.moodleSnapshot || null);
       setActiveReportJob(localData.activeReportJob || null);
@@ -265,6 +495,12 @@ export default function App() {
       setSelectedCourseId(localData.reportState.courses[0]?.id || '');
 
       try {
+        // Flush any offline edits FIRST so remote hydration never overwrites newer local changes
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          const flushResult = await flushOutboxMutations(uid);
+          setPendingOutboxCount(flushResult.remaining);
+        }
+
         const remote = await fetchWorkspace();
         setUserConfig(remote.config);
         setMoodleSnapshot(remote.moodle || null);
@@ -298,21 +534,27 @@ export default function App() {
             pdfs: remote.pdfs,
             reportState: remote.reportState,
             completionMap: remote.completionMap,
+            completionUpdatedAt: remote.completionUpdatedAt || {},
             chatThreads: remote.threads,
             pendingRegeneration: remote.pendingRegeneration,
             moodleSnapshot: remote.moodle || null,
             userConfig: remote.config,
           };
-          await syncLocalCacheFromRemote(remoteHydrated, uid);
-          setChats(remote.chats);
-          setAudios(remote.audios);
-          setPdfs(remote.pdfs);
+          const reconciled = await syncLocalCacheFromRemote(remoteHydrated, uid);
+          setChats(reconciled.chats);
+          setAudios(reconciled.audios);
+          setPdfs(reconciled.pdfs);
           setReportState(remote.reportState);
-          setCompletionMap(remote.completionMap);
-          setChatThreads(remote.threads);
+          setCompletionMap(reconciled.completionMap);
+          setCompletionUpdatedAt(reconciled.completionUpdatedAt);
+          completionUpdatedAtRef.current = reconciled.completionUpdatedAt;
+          setChatThreads(reconciled.chatThreads);
           setPendingRegeneration(remote.pendingRegeneration);
+          setLastSyncedAt(reconciled.lastSyncedAt);
           setSelectedCourseId(remote.reportState.courses[0]?.id || '');
         }
+        const remainingCount = await getOutboxCount(uid).catch(() => 0);
+        setPendingOutboxCount(remainingCount);
 
         const remoteJob = remote.activeReportJob || null;
         const localJob = localData.activeReportJob || null;
@@ -373,7 +615,17 @@ export default function App() {
   const currentUid = authUser?.uid;
   const dbOnline = Boolean(healthStatus?.dbConnected);
 
+  const queueMutation = async (
+    input: Parameters<typeof enqueueOutboxMutation>[0]
+  ) => {
+    if (!currentUid) return;
+    await enqueueOutboxMutation(input, currentUid).catch(() => undefined);
+    const count = await getOutboxCount(currentUid).catch(() => 0);
+    setPendingOutboxCount(count);
+  };
+
   const handleToggleCompletion = (id: string) => {
+    const nowIso = new Date().toISOString();
     setCompletionMap((prev) => {
       const current = prev[id] || 'pending';
       const nextStatus: CompletionStatus =
@@ -383,12 +635,54 @@ export default function App() {
             ? 'clarification'
             : 'pending';
       const updated = { ...prev, [id]: nextStatus };
+      const updatedTimes = { ...completionUpdatedAtRef.current, [id]: nowIso };
+      completionUpdatedAtRef.current = updatedTimes;
+      setCompletionUpdatedAt(updatedTimes);
+
       setMetaValue('completionMap', updated, currentUid).catch(() => {
         setBannerError('No se pudo guardar el estado de la entrega en caché local.');
       });
-      if (dbOnline) {
-        saveRemoteCompletionMap(updated).catch(() => {
-          setBannerError('No se pudo sincronizar el estado de la entrega en MongoDB.');
+      setMetaValue('completionUpdatedAt', updatedTimes, currentUid).catch(() => undefined);
+
+      const mutId = createClientMutationId();
+      if (isOnline && dbOnline) {
+        saveRemoteCompletionMap({ [id]: nextStatus }, { [id]: nowIso }, mutId)
+          .then((res) => {
+            if (res.completionMap && res.completionUpdatedAt) {
+              setMetaValue('lastSyncedAt', new Date().toISOString(), currentUid).catch(
+                () => undefined
+              );
+              setLastSyncedAt(new Date().toISOString());
+            }
+          })
+          .catch((err) => {
+            if (isTransientNetworkError(err)) {
+              void queueMutation({
+                mutationId: mutId,
+                entity: 'completion',
+                op: 'merge',
+                targetId: 'completionMap',
+                payload: {
+                  completionMap: { [id]: nextStatus },
+                  completionUpdatedAt: { [id]: nowIso },
+                },
+                clientTimestamp: nowIso,
+              });
+            } else {
+              setBannerError('No se pudo sincronizar el estado de la entrega en MongoDB.');
+            }
+          });
+      } else {
+        void queueMutation({
+          mutationId: mutId,
+          entity: 'completion',
+          op: 'merge',
+          targetId: 'completionMap',
+          payload: {
+            completionMap: { [id]: nextStatus },
+            completionUpdatedAt: { [id]: nowIso },
+          },
+          clientTimestamp: nowIso,
         });
       }
       return updated;
@@ -401,21 +695,11 @@ export default function App() {
   };
 
   const handleSaveAudioRecord = async (record: VoiceNoteItem) => {
+    const isNew = !audios.some((item) => item.id === record.id);
+    const mutId = createClientMutationId();
     let finalRecord = record;
-    if (dbOnline) {
-      try {
-        const remoteSaved = await saveRemoteAudio(record);
-        finalRecord = {
-          ...remoteSaved,
-          audioDataUrl: record.audioDataUrl || remoteSaved.audioDataUrl,
-        };
-      } catch (err) {
-        setBannerError(
-          err instanceof Error ? err.message : 'No se pudo guardar el audio en MongoDB.'
-        );
-      }
-    }
 
+    // Persist locally first for instant offline-safe availability
     await putRecord('audios', finalRecord, currentUid);
     setAudios((prev) => {
       const exists = prev.some((item) => item.id === finalRecord.id);
@@ -423,38 +707,83 @@ export default function App() {
         ? prev.map((item) => (item.id === finalRecord.id ? finalRecord : item))
         : [finalRecord, ...prev];
     });
+
+    if (isOnline && dbOnline) {
+      try {
+        const remoteSaved = await saveRemoteAudio(record, mutId);
+        finalRecord = {
+          ...remoteSaved,
+          audioDataUrl: record.audioDataUrl || remoteSaved.audioDataUrl,
+        };
+        await putRecord('audios', finalRecord, currentUid);
+        setAudios((prev) =>
+          prev.map((item) => (item.id === finalRecord.id ? finalRecord : item))
+        );
+        setLastSyncedAt(new Date().toISOString());
+      } catch (err) {
+        if (isTransientNetworkError(err)) {
+          await queueMutation({
+            mutationId: mutId,
+            entity: 'audio',
+            op: 'upsert',
+            targetId: record.id,
+            payload: record,
+            localOnlyBeforeCreate: isNew,
+          });
+        } else {
+          setBannerError(
+            err instanceof Error ? err.message : 'No se pudo guardar el audio en MongoDB.'
+          );
+        }
+      }
+    } else {
+      await queueMutation({
+        mutationId: mutId,
+        entity: 'audio',
+        op: 'upsert',
+        targetId: record.id,
+        payload: record,
+        localOnlyBeforeCreate: isNew,
+      });
+    }
+
     await markPendingRegeneration();
   };
 
   const handleDeleteAudioRecord = async (id: string) => {
+    const mutId = createClientMutationId();
     await deleteRecord('audios', id, currentUid);
     setAudios((prev) => prev.filter((item) => item.id !== id));
-    if (dbOnline) {
-      await deleteRemoteAudio(id).catch((err) => {
-        setBannerError(
-          err instanceof Error ? err.message : 'No se pudo eliminar el audio en MongoDB.'
-        );
+    if (isOnline && dbOnline) {
+      await deleteRemoteAudio(id, mutId).catch(async (err) => {
+        if (isTransientNetworkError(err)) {
+          await queueMutation({
+            mutationId: mutId,
+            entity: 'audio',
+            op: 'delete',
+            targetId: id,
+          });
+        } else {
+          setBannerError(
+            err instanceof Error ? err.message : 'No se pudo eliminar el audio en MongoDB.'
+          );
+        }
+      });
+    } else {
+      await queueMutation({
+        mutationId: mutId,
+        entity: 'audio',
+        op: 'delete',
+        targetId: id,
       });
     }
     await markPendingRegeneration();
   };
 
   const handleAddPdf = async (pdf: StoredPdfRecord) => {
+    const isNew = !pdfs.some((item) => item.id === pdf.id);
+    const mutId = createClientMutationId();
     let finalPdf = pdf;
-    // If /api/analyze-pdf did not already persist to GridFS + MongoDB, persist now
-    if (dbOnline && !pdf.gridFsFileId) {
-      try {
-        const remoteSaved = await saveRemotePdf(pdf);
-        finalPdf = {
-          ...remoteSaved,
-          pdfDataUrl: pdf.pdfDataUrl || remoteSaved.pdfDataUrl,
-        };
-      } catch (err) {
-        setBannerError(
-          err instanceof Error ? err.message : 'No se pudo guardar el PDF en MongoDB.'
-        );
-      }
-    }
 
     await putRecord('pdfs', finalPdf, currentUid);
     setPdfs((prev) => {
@@ -463,34 +792,91 @@ export default function App() {
         ? prev.map((item) => (item.id === finalPdf.id ? finalPdf : item))
         : [finalPdf, ...prev];
     });
+
+    // If /api/analyze-pdf did not already persist to GridFS + MongoDB, persist now
+    if (!pdf.gridFsFileId) {
+      if (isOnline && dbOnline) {
+        try {
+          const remoteSaved = await saveRemotePdf(pdf, mutId);
+          finalPdf = {
+            ...remoteSaved,
+            pdfDataUrl: pdf.pdfDataUrl || remoteSaved.pdfDataUrl,
+          };
+          await putRecord('pdfs', finalPdf, currentUid);
+          setPdfs((prev) =>
+            prev.map((item) => (item.id === finalPdf.id ? finalPdf : item))
+          );
+          setLastSyncedAt(new Date().toISOString());
+        } catch (err) {
+          if (isTransientNetworkError(err)) {
+            await queueMutation({
+              mutationId: mutId,
+              entity: 'pdf',
+              op: 'upsert',
+              targetId: pdf.id,
+              payload: pdf,
+              localOnlyBeforeCreate: isNew,
+            });
+          } else {
+            setBannerError(
+              err instanceof Error ? err.message : 'No se pudo guardar el PDF en MongoDB.'
+            );
+          }
+        }
+      } else {
+        await queueMutation({
+          mutationId: mutId,
+          entity: 'pdf',
+          op: 'upsert',
+          targetId: pdf.id,
+          payload: pdf,
+          localOnlyBeforeCreate: isNew,
+        });
+      }
+    }
+
     await markPendingRegeneration();
-    showNotice(`Archivo "${finalPdf.title}" guardado. Regenera el reporte para integrarlo.`);
+    showNotice(
+      isOnline && dbOnline
+        ? `Archivo "${finalPdf.title}" guardado. Regenera el reporte para integrarlo.`
+        : `Archivo "${finalPdf.title}" guardado en caché local; se sincronizará al reconectar.`
+    );
   };
 
   const handleDeletePdf = async (id: string) => {
+    const mutId = createClientMutationId();
     await deleteRecord('pdfs', id, currentUid);
     setPdfs((prev) => prev.filter((item) => item.id !== id));
-    if (dbOnline) {
-      await deleteRemotePdf(id).catch((err) => {
-        setBannerError(
-          err instanceof Error ? err.message : 'No se pudo eliminar el PDF en MongoDB.'
-        );
+    if (isOnline && dbOnline) {
+      await deleteRemotePdf(id, mutId).catch(async (err) => {
+        if (isTransientNetworkError(err)) {
+          await queueMutation({
+            mutationId: mutId,
+            entity: 'pdf',
+            op: 'delete',
+            targetId: id,
+          });
+        } else {
+          setBannerError(
+            err instanceof Error ? err.message : 'No se pudo eliminar el PDF en MongoDB.'
+          );
+        }
+      });
+    } else {
+      await queueMutation({
+        mutationId: mutId,
+        entity: 'pdf',
+        op: 'delete',
+        targetId: id,
       });
     }
     await markPendingRegeneration();
   };
 
   const handleReplaceOrAddChat = async (targetChatId: string, newRecord: StoredChatRecord) => {
+    const isNew = targetChatId === 'add-new' || !chats.some((c) => c.id === newRecord.id);
+    const mutId = createClientMutationId();
     let finalRecord = newRecord;
-    if (dbOnline) {
-      try {
-        finalRecord = await saveRemoteChat(newRecord);
-      } catch (err) {
-        setBannerError(
-          err instanceof Error ? err.message : 'No se pudo guardar el chat en MongoDB.'
-        );
-      }
-    }
 
     await putRecord('chats', finalRecord, currentUid);
     setChats((prev) => {
@@ -503,33 +889,112 @@ export default function App() {
       }
       return [...prev, finalRecord];
     });
+
+    if (isOnline && dbOnline) {
+      try {
+        finalRecord = await saveRemoteChat(newRecord, mutId);
+        await putRecord('chats', finalRecord, currentUid);
+        setChats((prev) =>
+          prev.map((c) => (c.id === finalRecord.id ? finalRecord : c))
+        );
+        setLastSyncedAt(new Date().toISOString());
+      } catch (err) {
+        if (isTransientNetworkError(err)) {
+          await queueMutation({
+            mutationId: mutId,
+            entity: 'chat',
+            op: 'upsert',
+            targetId: newRecord.id,
+            payload: newRecord,
+            localOnlyBeforeCreate: isNew,
+          });
+        } else {
+          setBannerError(
+            err instanceof Error ? err.message : 'No se pudo guardar el chat en MongoDB.'
+          );
+        }
+      }
+    } else {
+      await queueMutation({
+        mutationId: mutId,
+        entity: 'chat',
+        op: 'upsert',
+        targetId: newRecord.id,
+        payload: newRecord,
+        localOnlyBeforeCreate: isNew,
+      });
+    }
+
     await markPendingRegeneration();
-    showNotice(`Chat "${finalRecord.courseName}" (${finalRecord.messageCount} msgs) guardado.`);
+    showNotice(
+      isOnline && dbOnline
+        ? `Chat "${finalRecord.courseName}" (${finalRecord.messageCount} msgs) guardado.`
+        : `Chat "${finalRecord.courseName}" guardado en caché local; se sincronizará al reconectar.`
+    );
   };
 
   const handleSaveThread = async (thread: AskChatThread) => {
+    const isNew = !chatThreads.some((t) => t.id === thread.id);
+    const mutId = createClientMutationId();
     await putRecord('threads', thread, currentUid);
     setChatThreads((prev) => {
       const filtered = prev.filter((t) => t.id !== thread.id);
       return [thread, ...filtered].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     });
-    if (dbOnline) {
-      await saveRemoteThread(thread).catch((err) => {
-        setBannerError(
-          err instanceof Error ? err.message : 'No se pudo guardar el hilo en MongoDB.'
-        );
+    if (isOnline && dbOnline) {
+      await saveRemoteThread(thread, mutId).catch(async (err) => {
+        if (isTransientNetworkError(err)) {
+          await queueMutation({
+            mutationId: mutId,
+            entity: 'thread',
+            op: 'upsert',
+            targetId: thread.id,
+            payload: thread,
+            localOnlyBeforeCreate: isNew,
+          });
+        } else {
+          setBannerError(
+            err instanceof Error ? err.message : 'No se pudo guardar el hilo en MongoDB.'
+          );
+        }
+      });
+    } else {
+      await queueMutation({
+        mutationId: mutId,
+        entity: 'thread',
+        op: 'upsert',
+        targetId: thread.id,
+        payload: thread,
+        localOnlyBeforeCreate: isNew,
       });
     }
   };
 
   const handleDeleteThread = async (id: string) => {
+    const mutId = createClientMutationId();
     await deleteRecord('threads', id, currentUid);
     setChatThreads((prev) => prev.filter((t) => t.id !== id));
-    if (dbOnline) {
-      await deleteRemoteThread(id).catch((err) => {
-        setBannerError(
-          err instanceof Error ? err.message : 'No se pudo eliminar el hilo en MongoDB.'
-        );
+    if (isOnline && dbOnline) {
+      await deleteRemoteThread(id, mutId).catch(async (err) => {
+        if (isTransientNetworkError(err)) {
+          await queueMutation({
+            mutationId: mutId,
+            entity: 'thread',
+            op: 'delete',
+            targetId: id,
+          });
+        } else {
+          setBannerError(
+            err instanceof Error ? err.message : 'No se pudo eliminar el hilo en MongoDB.'
+          );
+        }
+      });
+    } else {
+      await queueMutation({
+        mutationId: mutId,
+        entity: 'thread',
+        op: 'delete',
+        targetId: id,
       });
     }
   };
@@ -555,7 +1020,9 @@ export default function App() {
       setActiveReportJob(null);
       setQueuedOfflineRegen(false);
       setReportNetworkPaused(false);
-      setSelectedCourseId((prev) => prev || nextState.courses[0]?.id || '');
+      setSelectedCourseId((prev) =>
+        nextState.courses.some((c) => c.id === prev) ? prev : nextState.courses[0]?.id || ''
+      );
       showNotice(
         fromBackground
           ? `Reporte regenerado en segundo plano (v${nextState.version}) y sincronizado.`
@@ -919,6 +1386,111 @@ export default function App() {
     }
   };
 
+  const handleRenameCourse = async (courseId: string, nextNickname: string | null) => {
+    const currentPrefs = userConfig?.preferences || {
+      autoConnectServer: true,
+      compactMode: false,
+      displayName: '',
+      courseNicknames: {},
+    };
+    const nextNicknames: Record<string, string> = {
+      ...(currentPrefs.courseNicknames || {}),
+    };
+    if (nextNickname && nextNickname.trim()) {
+      nextNicknames[courseId] = nextNickname.trim().slice(0, 48);
+    } else {
+      delete nextNicknames[courseId];
+    }
+
+    if (userConfig) {
+      const optimistic: PublicUserConfigSummary = {
+        ...userConfig,
+        preferences: {
+          ...currentPrefs,
+          courseNicknames: nextNicknames,
+        },
+      };
+      setUserConfig(optimistic);
+      await setMetaValue('userConfig', optimistic, currentUid).catch(() => undefined);
+    }
+
+    if (isOnline && dbOnline) {
+      try {
+        const updated = await saveUserPreferences({ courseNicknames: nextNicknames });
+        setUserConfig(updated);
+        await setMetaValue('userConfig', updated, currentUid).catch(() => undefined);
+      } catch (err) {
+        setBannerError(
+          err instanceof Error
+            ? err.message
+            : 'No se pudo guardar el apodo de la materia en la nube.'
+        );
+      }
+    }
+  };
+
+  const handleBulkDeleteScope = async (scope: BulkDeleteScope) => {
+    const mutId = createClientMutationId();
+    if (isOnline && dbOnline) {
+      await bulkDeleteRemoteScope(scope, mutId);
+    }
+
+    const emptyReport = createEmptyReportState();
+    const entitiesToClear: OutboxEntity[] = [];
+
+    if (scope === 'corpus' || scope === 'chats') {
+      await clearStoreRecords('chats', currentUid).catch(() => undefined);
+      setChats([]);
+      entitiesToClear.push('chat');
+    }
+    if (scope === 'corpus' || scope === 'pdfs') {
+      await clearStoreRecords('pdfs', currentUid).catch(() => undefined);
+      setPdfs([]);
+      entitiesToClear.push('pdf');
+    }
+    if (scope === 'corpus' || scope === 'audios') {
+      await clearStoreRecords('audios', currentUid).catch(() => undefined);
+      setAudios([]);
+      entitiesToClear.push('audio');
+    }
+    if (scope === 'corpus' || scope === 'threads') {
+      await clearStoreRecords('threads', currentUid).catch(() => undefined);
+      setChatThreads([]);
+      entitiesToClear.push('thread');
+    }
+    if (scope === 'corpus' || scope === 'report') {
+      await setMetaValue('reportState', emptyReport, currentUid).catch(() => undefined);
+      await setMetaValue('completionMap', {}, currentUid).catch(() => undefined);
+      await setMetaValue('completionUpdatedAt', {}, currentUid).catch(() => undefined);
+      await setMetaValue('activeReportJob', null, currentUid).catch(() => undefined);
+      await setMetaValue('queuedReportRegeneration', false, currentUid).catch(() => undefined);
+      setReportState(emptyReport);
+      setCompletionMap({});
+      completionUpdatedAtRef.current = {};
+      setCompletionUpdatedAt({});
+      setActiveReportJob(null);
+      setQueuedOfflineRegen(false);
+      setSelectedCourseId('');
+      entitiesToClear.push('completion');
+    }
+
+    if (scope === 'corpus' || scope === 'report') {
+      await setMetaValue('pendingRegeneration', false, currentUid).catch(() => undefined);
+      setPendingRegeneration(false);
+    } else if (scope === 'chats' || scope === 'pdfs' || scope === 'audios') {
+      await markPendingRegeneration();
+    }
+
+    if (entitiesToClear.length > 0) {
+      await clearOutboxForEntities(entitiesToClear, currentUid).catch(() => undefined);
+      const count = await getOutboxCount(currentUid).catch(() => 0);
+      setPendingOutboxCount(count);
+    }
+
+    setLastSyncedAt(new Date().toISOString());
+    showNotice('Limpieza completada en la nube y en tu caché local.');
+  };
+
   const handleJumpToCourse = (courseId: CourseId) => {
     setSelectedCourseId(courseId);
     setActiveTab('courses');
@@ -941,8 +1513,8 @@ export default function App() {
         <HomePageView
           firebaseConfigured={firebaseConfigured}
           healthStatus={healthStatus}
-          checkingHealth={checkingHealth}
-          onPingServer={handlePingServer}
+          checkingHealth={checkingHealth || wakingServer}
+          onPingServer={handleManualPingServer}
           theme={theme}
           onToggleTheme={toggleTheme}
           pwaBannerDismissed={pwaBannerDismissed}
@@ -964,6 +1536,49 @@ export default function App() {
   }
 
   const serverOnline = Boolean(healthStatus?.ok);
+  const connectionMode: 'connected' | 'cached' | 'waking' | 'offline' = !isOnline
+    ? 'offline'
+    : wakingServer
+      ? 'waking'
+      : serverOnline && dbOnline
+        ? 'connected'
+        : 'cached';
+
+  const statusLabel =
+    connectionMode === 'connected'
+      ? 'Conectado'
+      : connectionMode === 'waking'
+        ? 'Despertando...'
+        : connectionMode === 'offline'
+          ? 'Sin conexión'
+          : 'En caché';
+
+  const statusDotClass =
+    connectionMode === 'connected'
+      ? 'bg-[#16A34A]'
+      : connectionMode === 'offline'
+        ? 'bg-[#DC2626]'
+        : 'bg-[#D97706]';
+
+  const lastCheckLabel = lastHealthCheckAt
+    ? new Date(lastHealthCheckAt).toLocaleTimeString('es-VE', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      })
+    : 'Pendiente';
+
+  const statusTooltipLines = [
+    `Estado: ${statusLabel}${serverOnline && !dbOnline ? ' (servidor activo, MongoDB sin conexión)' : ''}`,
+    `Última verificación: ${lastCheckLabel}${healthStatus?.latencyMs ? ` · ${healthStatus.latencyMs} ms` : ''}`,
+    `Versión local: v${APP_VERSION} (${formatShortBuildId(APP_BUILD_ID)})`,
+    healthStatus?.buildId ? `Versión servidor: v${healthStatus.version} (${formatShortBuildId(healthStatus.buildId)})` : '',
+    pendingOutboxCount > 0 ? `Cambios pendientes de sincronizar: ${pendingOutboxCount}` : '',
+    connectionMode === 'connected'
+      ? 'Clic para verificar estado y buscar actualizaciones.'
+      : 'Clic para despertar el servidor y sincronizar cambios pendientes.',
+  ].filter(Boolean);
+  const statusTooltip = statusTooltipLines.join('\n');
   const userLabel =
     userConfig?.preferences.displayName || authUser.displayName || authUser.email || 'Mi cuenta';
   const isBlankWorkspace =
@@ -1060,19 +1675,21 @@ export default function App() {
             <div className="mt-2 space-y-1">
               {reportState.courses.map((c) => {
                 const isCurrent = activeTab === 'courses' && selectedCourseId === c.id;
+                const displayName = getCourseDisplayName(c, userConfig?.preferences.courseNicknames);
                 return (
                   <button
                     key={c.id}
                     type="button"
+                    title={c.name}
                     onClick={() => handleJumpToCourse(c.id)}
-                    className={`flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs transition-colors ${
+                    className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors ${
                       isCurrent
                         ? 'bg-[#F1F5F9] font-semibold text-[#0F172A] dark:bg-[#1E293B] dark:text-[#F1F5F9]'
                         : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A] dark:text-[#94A3B8] dark:hover:bg-[#1E293B]/60 dark:hover:text-[#F1F5F9]'
                     }`}
                   >
-                    <span className="truncate">{c.name}</span>
-                    <span className="ml-2 shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums dark:text-[#94A3B8]">
+                    <span className="truncate">{displayName}</span>
+                    <span className="shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums dark:text-[#94A3B8]">
                       {c.messageCount}
                     </span>
                   </button>
@@ -1165,34 +1782,25 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            {/* Server + MongoDB Connection Indicator */}
+            {/* 4-State Live Server + MongoDB Connection Indicator */}
             <button
               type="button"
-              onClick={() => void handlePingServer()}
-              disabled={checkingHealth}
-              title="Haz clic para verificar o despertar la conexión con el servidor y MongoDB"
-              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] transition-colors hover:bg-[#F8FAFC] disabled:opacity-60 dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]"
+              onClick={() => void handleManualPingServer()}
+              disabled={checkingHealth || wakingServer}
+              title={statusTooltip}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#0F172A] transition-colors hover:bg-[#F8FAFC] disabled:opacity-75 dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:hover:bg-[#334155]"
             >
-              {checkingHealth ? (
-                <Loader2 className="h-3 w-3 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
+              {connectionMode === 'waking' || checkingHealth || syncingOutbox ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
               ) : (
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    !serverOnline
-                      ? 'bg-[#DC2626]'
-                      : dbOnline
-                        ? 'bg-[#16A34A]'
-                        : 'bg-[#D97706]'
-                  }`}
-                />
+                <span className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass}`} />
               )}
-              <span className="hidden sm:inline">
-                {!serverOnline
-                  ? 'Desconectado'
-                  : dbOnline
-                    ? 'Conectado'
-                    : 'Sin MongoDB'}
-              </span>
+              <span className="hidden sm:inline">{statusLabel}</span>
+              {pendingOutboxCount > 0 && (
+                <span className="font-mono text-[10px] tabular-nums text-[#D97706] dark:text-[#FBBF24]">
+                  · {pendingOutboxCount} pend.
+                </span>
+              )}
             </button>
 
             <button
@@ -1251,6 +1859,50 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {appUpdate.updateAvailable && !updateBannerDismissed && (
+          <div className="no-print mx-auto max-w-[1280px] px-4 pt-4 md:px-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 text-xs text-[#1E3A8A] dark:border-[#1E3A8A] dark:bg-[#172554]/60 dark:text-[#BFDBFE]">
+              <div className="flex min-w-0 items-center gap-2">
+                <RefreshCw
+                  className={`h-3.5 w-3.5 shrink-0 text-[#2563EB] dark:text-[#60A5FA] ${
+                    appUpdate.applyingUpdate ? 'animate-spin' : ''
+                  }`}
+                />
+                <span className="truncate">
+                  Hay una nueva versión disponible
+                  {appUpdate.serverBuildId ? (
+                    <span className="ml-1.5 font-mono text-[11px] tabular-nums text-[#3B82F6] dark:text-[#93C5FD]">
+                      ({formatShortBuildId(appUpdate.serverBuildId)})
+                    </span>
+                  ) : null}
+                  . Tus datos locales y cambios pendientes se conservarán.
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={appUpdate.applyingUpdate}
+                  onClick={() => void applyAppUpdate()}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-[#2563EB] px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-60"
+                >
+                  {appUpdate.applyingUpdate && <Loader2 className="h-3 w-3 animate-spin" />}
+                  <span>
+                    {appUpdate.applyingUpdate ? 'Actualizando...' : 'Actualizar ahora'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Ocultar aviso de actualización"
+                  onClick={() => setUpdateBannerDismissed(true)}
+                  className="shrink-0 text-[#1E3A8A] hover:opacity-75 dark:text-[#BFDBFE]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {(bannerError || bannerNotice) && (
           <div className="no-print mx-auto max-w-[1280px] px-4 pt-4 md:px-6">
@@ -1373,6 +2025,7 @@ export default function App() {
               <DeadlinesView
                 reportState={reportState}
                 completionMap={completionMap}
+                courseNicknames={userConfig?.preferences.courseNicknames}
                 pendingRegeneration={pendingRegeneration}
                 regenerating={regenerating}
                 compactMode={Boolean(userConfig?.preferences.compactMode)}
@@ -1387,7 +2040,9 @@ export default function App() {
             <CoursesView
               courses={reportState.courses}
               selectedCourseId={selectedCourseId}
+              courseNicknames={userConfig?.preferences.courseNicknames}
               onSelectCourse={setSelectedCourseId}
+              onRenameCourse={handleRenameCourse}
             />
           )}
 
@@ -1400,6 +2055,7 @@ export default function App() {
               threads={chatThreads}
               moodle={moodleSnapshot}
               aiProvider={userConfig?.aiProvider}
+              courseNicknames={userConfig?.preferences.courseNicknames}
               onSaveThread={handleSaveThread}
               onDeleteThread={handleDeleteThread}
             />
@@ -1438,6 +2094,7 @@ export default function App() {
               audios={audios}
               pdfs={pdfs}
               completionMap={completionMap}
+              courseNicknames={userConfig?.preferences.courseNicknames}
               pendingRegeneration={pendingRegeneration}
               regenerating={regenerating}
               compactMode={Boolean(userConfig?.preferences.compactMode)}
@@ -1464,7 +2121,12 @@ export default function App() {
               dbConnected={dbOnline}
               hostGeminiFallbackEnabled={hostGeminiFallbackEnabled}
               healthStatus={healthStatus}
-              checkingHealth={checkingHealth}
+              checkingHealth={checkingHealth || wakingServer}
+              connectionMode={connectionMode}
+              pendingOutboxCount={pendingOutboxCount}
+              lastSyncedAt={lastSyncedAt}
+              syncingOutbox={syncingOutbox}
+              appUpdate={appUpdate}
               config={userConfig}
               moodle={moodleSnapshot}
               counts={{
@@ -1477,7 +2139,21 @@ export default function App() {
               exportingBackup={exportingBackup}
               theme={theme}
               onToggleTheme={toggleTheme}
-              onPingServer={handlePingServer}
+              onPingServer={handleManualPingServer}
+              onSyncOutboxNow={async () => {
+                if (authUser?.uid) {
+                  await flushOutboxForUser(authUser.uid, true);
+                }
+              }}
+              onCheckForUpdate={async () => {
+                const res = await checkForAppUpdate();
+                if (res.updateAvailable) {
+                  setUpdateBannerDismissed(false);
+                } else {
+                  showNotice('Estás usando la versión más reciente de la aplicación.');
+                }
+              }}
+              onApplyUpdate={() => void applyAppUpdate()}
               onAuthMethodsChanged={handleAuthMethodsChanged}
               onConfigUpdated={(next) => {
                 setUserConfig(next);
@@ -1502,6 +2178,7 @@ export default function App() {
               onSelectBackupFile={handleSelectBackupFile}
               onResetLocalWorkspace={handleResetBaseline}
               onAccountDataWiped={handleResetBaseline}
+              onBulkDeleteScope={handleBulkDeleteScope}
               onSignOut={async () => {
                 await signOutUser();
               }}

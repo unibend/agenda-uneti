@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
   Download,
   FileCode2,
   FileText,
@@ -10,6 +12,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { REPORT_REFERENCE_DATE } from '../data/academicReportData';
+import { getCourseDisplayName } from '../lib/courseDisplay';
 import {
   AcademicReportState,
   CompletionStatus,
@@ -22,6 +25,7 @@ interface ExecutiveReportViewProps {
   audios: VoiceNoteItem[];
   pdfs: StoredPdfRecord[];
   completionMap: Record<string, CompletionStatus>;
+  courseNicknames?: Record<string, string>;
   pendingRegeneration: boolean;
   regenerating: boolean;
   compactMode?: boolean;
@@ -115,12 +119,21 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   audios,
   pdfs,
   completionMap,
+  courseNicknames,
   pendingRegeneration,
   regenerating,
   compactMode = false,
   onRegenerateReport,
 }) => {
   const cellPad = compactMode ? 'px-3 py-2 align-top' : 'px-3 py-3 align-top';
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({
+    discrepancies: true,
+    policies: false,
+    sources: false,
+    missing: false,
+  });
+  const toggleSection = (key: string) =>
+    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
   const triggerDownload = (content: string, filename: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
@@ -277,134 +290,228 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
 
         {/* Section 2: Discrepancies & Risk Matrix */}
         <section className="print-break-inside-avoid space-y-3">
-          <div className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 text-[#D97706] dark:text-[#FBBF24]" />
-            <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
-              2. Matriz de Riesgos y Discrepancias ({reportState.discrepancies.length})
-            </h2>
-          </div>
-          <div className="overflow-x-auto rounded-md border border-[#E2E8F0] dark:border-[#334155]">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead>
-                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold uppercase tracking-wider text-[#64748B] dark:border-[#1F2937] dark:bg-[#0F172A] dark:text-[#94A3B8]">
-                  <th className="px-3 py-2.5">Materia</th>
-                  <th className="px-3 py-2.5">Conflicto / Riesgo</th>
-                  <th className="px-3 py-2.5">Evidencia</th>
-                  <th className="px-3 py-2.5">Acción Recomendada</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#1F2937]">
-                {reportState.discrepancies.map((risk) => (
-                  <tr key={risk.id}>
-                    <td className={`${cellPad} font-medium text-[#0F172A] dark:text-[#F1F5F9]`}>
-                      {risk.courseName}
-                      <div
-                        className={`mt-0.5 font-mono text-[11px] uppercase ${
-                          risk.severity === 'high'
-                            ? 'text-[#DC2626] dark:text-[#F87171]'
-                            : risk.severity === 'medium'
-                              ? 'text-[#D97706] dark:text-[#FBBF24]'
-                              : 'text-[#64748B] dark:text-[#94A3B8]'
-                        }`}
-                      >
-                        Riesgo {risk.severity === 'high' ? 'Alto' : risk.severity === 'medium' ? 'Medio' : 'Bajo'}
-                      </div>
-                    </td>
-                    <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>
-                      <div className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">{risk.title}</div>
-                      <p className="mt-0.5 leading-relaxed">{risk.conflictDetail}</p>
-                    </td>
-                    <td className={`whitespace-nowrap font-mono text-[#475569] tabular-nums dark:text-[#94A3B8] ${cellPad}`}>
-                      {risk.evidenceMessages}
-                    </td>
-                    <td className={`${cellPad} leading-relaxed text-[#334155] dark:text-[#CBD5E1]`}>
-                      {risk.recommendedAction}
-                    </td>
+          <button
+            type="button"
+            onClick={() => toggleSection('discrepancies')}
+            className="no-print flex w-full items-center justify-between gap-2 text-left"
+          >
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 text-[#D97706] dark:text-[#FBBF24]" />
+              <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
+                2. Riesgos y discrepancias ({reportState.discrepancies.length})
+              </h2>
+            </div>
+            {openSections.discrepancies ? (
+              <ChevronDown className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+            ) : (
+              <ChevronRight className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+            )}
+          </button>
+          <h2 className="hidden font-display text-lg font-bold text-[#0F172A] print:block">
+            2. Riesgos y discrepancias ({reportState.discrepancies.length})
+          </h2>
+          {openSections.discrepancies && (
+            <div className="overflow-x-auto rounded-md border border-[#E2E8F0] dark:border-[#334155]">
+              <table className="w-full min-w-[600px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold text-[#64748B] dark:border-[#1F2937] dark:bg-[#0F172A] dark:text-[#94A3B8]">
+                    <th className="px-3 py-2.5">Materia</th>
+                    <th className="px-3 py-2.5">Conflicto / riesgo</th>
+                    <th className="px-3 py-2.5">Evidencia</th>
+                    <th className="px-3 py-2.5">Acción recomendada</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#1F2937]">
+                  {reportState.discrepancies.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-6 text-center text-[#64748B] dark:text-[#94A3B8]">
+                        No se detectaron conflictos activos entre fuentes.
+                      </td>
+                    </tr>
+                  ) : (
+                    reportState.discrepancies.map((risk) => (
+                      <tr key={risk.id}>
+                        <td className={`${cellPad} font-medium text-[#0F172A] dark:text-[#F1F5F9]`}>
+                          <span title={risk.courseName}>
+                            {getCourseDisplayName(
+                              { id: risk.courseId, name: risk.courseName },
+                              courseNicknames
+                            )}
+                          </span>
+                          <div
+                            className={`mt-0.5 font-mono text-[11px] ${
+                              risk.severity === 'high'
+                                ? 'text-[#DC2626] dark:text-[#F87171]'
+                                : risk.severity === 'medium'
+                                  ? 'text-[#D97706] dark:text-[#FBBF24]'
+                                  : 'text-[#64748B] dark:text-[#94A3B8]'
+                            }`}
+                          >
+                            Riesgo {risk.severity === 'high' ? 'alto' : risk.severity === 'medium' ? 'medio' : 'bajo'}
+                          </div>
+                        </td>
+                        <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>
+                          <div className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">{risk.title}</div>
+                          <p className="mt-0.5 leading-relaxed">{risk.conflictDetail}</p>
+                        </td>
+                        <td className={`max-w-[180px] break-words font-mono text-[#475569] tabular-nums dark:text-[#94A3B8] ${cellPad}`}>
+                          {risk.evidenceMessages}
+                        </td>
+                        <td className={`${cellPad} leading-relaxed text-[#334155] dark:text-[#CBD5E1]`}>
+                          {risk.recommendedAction}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
 
         {/* Section 3: Team Rules & Submission Channels Matrix */}
         <section className="print-break-inside-avoid space-y-3">
-          <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
-            3. Reglas de Equipos, Canales de Entrega y Uso de IA
+          <button
+            type="button"
+            onClick={() => toggleSection('policies')}
+            className="no-print flex w-full items-center justify-between gap-2 text-left"
+          >
+            <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
+              3. Reglas de equipos y canales ({reportState.courses.length})
+            </h2>
+            {openSections.policies ? (
+              <ChevronDown className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+            ) : (
+              <ChevronRight className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+            )}
+          </button>
+          <h2 className="hidden font-display text-lg font-bold text-[#0F172A] print:block">
+            3. Reglas de equipos y canales ({reportState.courses.length})
           </h2>
-          <div className="overflow-x-auto rounded-md border border-[#E2E8F0] dark:border-[#334155]">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead>
-                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold uppercase tracking-wider text-[#64748B] dark:border-[#1F2937] dark:bg-[#0F172A] dark:text-[#94A3B8]">
-                  <th className="px-3 py-2.5">Materia &amp; Docente</th>
-                  <th className="px-3 py-2.5">Horario Vigente</th>
-                  <th className="px-3 py-2.5">Regla de Equipos</th>
-                  <th className="px-3 py-2.5">Canal Estricto</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#1F2937]">
-                {reportState.courses.map((c) => (
-                  <tr key={c.id}>
-                    <td className={cellPad}>
-                      <div className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">{c.name}</div>
-                      <div className="mt-0.5 text-[#64748B] dark:text-[#94A3B8]">{c.professor}</div>
-                    </td>
-                    <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>{c.schedule}</td>
-                    <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>{c.teamPolicy}</td>
-                    <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>
-                      {c.submissionChannels[0]}
-                    </td>
+          {openSections.policies && (
+            <div className="overflow-x-auto rounded-md border border-[#E2E8F0] dark:border-[#334155]">
+              <table className="w-full min-w-[580px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-semibold text-[#64748B] dark:border-[#1F2937] dark:bg-[#0F172A] dark:text-[#94A3B8]">
+                    <th className="px-3 py-2.5">Materia y docente</th>
+                    <th className="px-3 py-2.5">Horario</th>
+                    <th className="px-3 py-2.5">Equipos</th>
+                    <th className="px-3 py-2.5">Canal principal</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#1F2937]">
+                  {reportState.courses.map((c) => (
+                    <tr key={c.id}>
+                      <td className={cellPad}>
+                        <div className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]" title={c.name}>
+                          {getCourseDisplayName(c, courseNicknames)}
+                        </div>
+                        <div className="mt-0.5 text-[#64748B] dark:text-[#94A3B8]">{c.professor}</div>
+                      </td>
+                      <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>{c.schedule}</td>
+                      <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>{c.teamPolicy}</td>
+                      <td className={`${cellPad} text-[#334155] dark:text-[#CBD5E1]`}>
+                        {c.submissionChannels[0] || 'No especificado'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
 
         {/* Section 4: Incorporated PDFs & Audios */}
         <section className="print-break-inside-avoid space-y-3">
-          <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
-            4. Fuentes Multimedia y Documentos PDF Incorporados ({pdfs.length} PDFs · {audios.length} Audios)
+          <button
+            type="button"
+            onClick={() => toggleSection('sources')}
+            className="no-print flex w-full items-center justify-between gap-2 text-left"
+          >
+            <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
+              4. Documentos y audios ({pdfs.length} PDFs · {audios.length} audios)
+            </h2>
+            {openSections.sources ? (
+              <ChevronDown className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+            ) : (
+              <ChevronRight className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+            )}
+          </button>
+          <h2 className="hidden font-display text-lg font-bold text-[#0F172A] print:block">
+            4. Documentos y audios ({pdfs.length} PDFs · {audios.length} audios)
           </h2>
-          <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] dark:divide-[#1F2937] dark:border-[#334155]">
-            {pdfs.map((p) => (
-              <div key={p.id} className="px-4 py-3 text-xs">
-                <div className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
-                  {p.title} <span className="font-mono font-normal text-[#64748B] dark:text-[#94A3B8]">({p.filename})</span>
+          {openSections.sources && (
+            <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] dark:divide-[#1F2937] dark:border-[#334155]">
+              {pdfs.length === 0 ? (
+                <div className="px-4 py-4 text-xs text-[#64748B] dark:text-[#94A3B8]">
+                  No hay documentos PDF incorporados todavía.
                 </div>
-                <p className="mt-0.5 text-[#475569] dark:text-[#94A3B8]">{p.summary}</p>
-              </div>
-            ))}
-          </div>
+              ) : (
+                pdfs.map((p) => (
+                  <div key={p.id} className="px-4 py-3 text-xs">
+                    <div className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                      {p.title}{' '}
+                      <span className="font-mono font-normal text-[#64748B] dark:text-[#94A3B8]">
+                        ({p.filename})
+                      </span>
+                    </div>
+                    <p className="mt-0.5 line-clamp-2 text-[#475569] dark:text-[#94A3B8]">
+                      {p.summary}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
         </section>
 
         {/* Section 5: Missing / Unexported Files Audit */}
         {reportState.missingArtifacts.length > 0 && (
           <section className="print-break-inside-avoid space-y-3">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
-              <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
-                5. Artefactos Aún Faltantes en el Corpus
-              </h2>
-            </div>
-            <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] dark:divide-[#1F2937] dark:border-[#334155]">
-              {reportState.missingArtifacts.map((item, idx) => (
-                <div
-                  key={idx}
-                  className="flex flex-col gap-1 px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div>
-                    <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">{item.artifactName}</span>
-                    <span className="mx-1.5 text-[#94A3B8] dark:text-[#64748B]">·</span>
-                    <span className="text-[#475569] dark:text-[#CBD5E1]">{item.courseName}</span>
-                    <div className="mt-0.5 text-[#64748B] dark:text-[#94A3B8]">{item.context}</div>
+            <button
+              type="button"
+              onClick={() => toggleSection('missing')}
+              className="no-print flex w-full items-center justify-between gap-2 text-left"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+                <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9]">
+                  5. Artefactos faltantes ({reportState.missingArtifacts.length})
+                </h2>
+              </div>
+              {openSections.missing ? (
+                <ChevronDown className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-[#64748B] dark:text-[#94A3B8]" />
+              )}
+            </button>
+            <h2 className="hidden font-display text-lg font-bold text-[#0F172A] print:block">
+              5. Artefactos faltantes ({reportState.missingArtifacts.length})
+            </h2>
+            {openSections.missing && (
+              <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] dark:divide-[#1F2937] dark:border-[#334155]">
+                {reportState.missingArtifacts.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className="flex flex-col gap-1 px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                        {item.artifactName}
+                      </span>
+                      <span className="mx-1.5 text-[#94A3B8] dark:text-[#64748B]">·</span>
+                      <span className="text-[#475569] dark:text-[#CBD5E1]" title={item.courseName}>
+                        {getCourseDisplayName({ name: item.courseName }, courseNicknames)}
+                      </span>
+                      <div className="mt-0.5 text-[#64748B] dark:text-[#94A3B8]">{item.context}</div>
+                    </div>
+                    <div className="shrink-0 font-mono text-[#64748B] tabular-nums dark:text-[#94A3B8]">
+                      {item.artifactType} · {item.sourceMessage}
+                    </div>
                   </div>
-                  <div className="shrink-0 font-mono text-[#64748B] tabular-nums dark:text-[#94A3B8]">
-                    {item.artifactType} · {item.sourceMessage}
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </section>
         )}
       </article>

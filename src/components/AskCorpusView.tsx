@@ -16,6 +16,10 @@ import {
 } from 'lucide-react';
 import { authorizedFetch, type AiProviderKind } from '../lib/apiClient';
 import {
+  getCourseDisplayCode,
+  getCourseDisplayName,
+} from '../lib/courseDisplay';
+import {
   AskChatThread,
   AskCorpusResponse,
   ChatExchange,
@@ -34,6 +38,7 @@ interface AskCorpusViewProps {
   threads: AskChatThread[];
   moodle?: MoodleSnapshotPayload | null;
   aiProvider?: AiProviderKind;
+  courseNicknames?: Record<string, string>;
   onSaveThread: (thread: AskChatThread) => Promise<void>;
   onDeleteThread: (id: string) => Promise<void>;
 }
@@ -59,6 +64,7 @@ export const AskCorpusView: React.FC<AskCorpusViewProps> = ({
   threads,
   moodle,
   aiProvider = 'gemini',
+  courseNicknames,
   onSaveThread,
   onDeleteThread,
 }) => {
@@ -69,13 +75,20 @@ export const AskCorpusView: React.FC<AskCorpusViewProps> = ({
   const availableSources = useMemo<SourceCheckboxOption[]>(() => {
     const map = new Map<string, SourceCheckboxOption>();
     for (const c of courses) {
-      map.set(c.id, { id: c.id, label: c.name, sublabel: c.code || 'Materia' });
+      map.set(c.id, {
+        id: c.id,
+        label: getCourseDisplayName(c, courseNicknames),
+        sublabel: getCourseDisplayCode(c),
+      });
     }
     for (const ch of chats) {
       if (!map.has(ch.courseId)) {
         map.set(ch.courseId, {
           id: ch.courseId,
-          label: ch.courseName,
+          label: getCourseDisplayName(
+            { id: ch.courseId, code: ch.courseCode, name: ch.courseName },
+            courseNicknames
+          ),
           sublabel: `${ch.messageCount} msgs`,
         });
       }
@@ -93,7 +106,7 @@ export const AskCorpusView: React.FC<AskCorpusViewProps> = ({
         : 'Fuente del campus',
     });
     return Array.from(map.values());
-  }, [courses, chats, moodle]);
+  }, [courses, chats, moodle, courseNicknames]);
 
   const allSourceIds = useMemo(
     () => availableSources.map((s) => s.id),

@@ -40,6 +40,8 @@ async function ensureIndexes(db: Db): Promise<void> {
     db.collection('moodle_snapshots').createIndex({ userId: 1 }, { unique: true }),
     db.collection('moodle_changes').createIndex({ userId: 1, detectedAt: -1 }),
     db.collection('media.files').createIndex({ 'metadata.userId': 1 }),
+    db.collection('idempotency_keys').createIndex({ userId: 1, key: 1 }, { unique: true }),
+    db.collection('idempotency_keys').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
   ]);
 
   indexesEnsured = true;

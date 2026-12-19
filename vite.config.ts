@@ -5,13 +5,26 @@ import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
+  const isBuild = command === 'build';
+  const appBuildId =
+    process.env.APP_BUILD_ID?.trim() ||
+    process.env.RENDER_GIT_COMMIT?.trim().slice(0, 12) ||
+    (isBuild
+      ? new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
+      : 'dev-local');
+  const cacheSchemaVersion = 2;
+
   return {
+    define: {
+      __APP_BUILD_ID__: JSON.stringify(appBuildId),
+      __CACHE_SCHEMA_VERSION__: JSON.stringify(cacheSchemaVersion),
+    },
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: [],
         manifest: {
           id: '/',
@@ -47,8 +60,12 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cacheId: 'uneti-tracker-v2',
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: false,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/build-meta\.json$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -100,6 +117,22 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
+          }
+          if (fs.existsSync(distDir)) {
+            fs.writeFileSync(
+              path.join(distDir, 'build-meta.json'),
+              JSON.stringify(
+                {
+                  version: '2.0.0',
+                  buildId: appBuildId,
+                  cacheSchemaVersion,
+                  builtAt: new Date().toISOString(),
+                },
+                null,
+                2
+              ),
+              'utf8'
+            );
           }
         },
       },

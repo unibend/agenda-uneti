@@ -1,6 +1,6 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { registerSW } from 'virtual:pwa-register';
+import { initAppUpdater } from './lib/appUpdater';
 import App from './App.tsx';
 import './index.css';
 
@@ -52,18 +52,7 @@ class RootErrorBoundary extends React.Component<
   }
 }
 
-if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-  try {
-    registerSW({
-      immediate: true,
-      onRegisterError(err) {
-        console.warn('Service Worker registration skipped:', err);
-      },
-    });
-  } catch (err) {
-    console.warn('Service Worker initialization error:', err);
-  }
-}
+initAppUpdater();
 
 createRoot(document.getElementById('root')!).render(
   <RootErrorBoundary>

@@ -25,6 +25,12 @@ import {
   saveUserReportState,
   upsertReportJob,
 } from '../db/repository.ts';
+import {
+  computeCourseNameSimilarity,
+  inferCourseCodeFromName,
+  isGenericCourseCode,
+  matchCourseAlias,
+} from '../../lib/courseDisplay.ts';
 
 export interface RegenerateReportInputBody {
   chats?: StoredChatRecord[];
@@ -318,34 +324,95 @@ function formatMoodleDueDate(dueAt: number | null): {
   };
 }
 
+function buildStableDeadlineId(params: {
+  courseId: string;
+  title: string;
+  fallbackKey?: string;
+}): string {
+  const courseSlug = slugifyCourseId(params.courseId || 'general').slice(0, 24);
+  const titleNorm = normalizeTextKey(params.title || params.fallbackKey || 'entrega');
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${courseSlug}::${titleNorm}`)
+    .digest('hex')
+    .slice(0, 10);
+  return `dl_${courseSlug}_${hash}`;
+}
+
 function findMatchingCourseId(
   map: Map<string, CourseDetail>,
-  candidate: { courseId?: string; courseCode?: string; courseName?: string }
+  candidate: { courseId?: string; courseCode?: string; courseName?: string; telegramTitle?: string }
 ): string | null {
   const id = (candidate.courseId || '').trim();
   if (id && id !== 'general' && map.has(id)) return id;
 
-  const targetCode = normalizeTextKey(candidate.courseCode || '');
+  const rawCode = (candidate.courseCode || '').trim();
+  const targetCode = isGenericCourseCode(rawCode) ? '' : normalizeTextKey(rawCode);
   const targetName = normalizeTextKey(candidate.courseName || '');
+  const targetTg = normalizeTextKey(candidate.telegramTitle || '');
 
+  // 1. Exact non-generic code or exact name/telegramTitle match
   for (const [key, course] of map.entries()) {
-    const cCode = normalizeTextKey(course.code || '');
+    const cCode = isGenericCourseCode(course.code) ? '' : normalizeTextKey(course.code || '');
     const cName = normalizeTextKey(course.name || '');
     const cTg = normalizeTextKey(course.telegramTitle || '');
     if (targetCode && targetCode.length >= 2 && cCode && cCode === targetCode) return key;
-    if (targetName && (cName === targetName || cTg === targetName)) return key;
+    if (targetName && (cName === targetName || (cTg && cTg === targetName))) return key;
+    if (targetTg && (cTg === targetTg || cName === targetTg)) return key;
   }
 
-  if (targetName && targetName.length >= 4) {
+  // 2. Canonical UNETI alias match (e.g., PST III <-> Proyecto Sociotecnológico III)
+  const candAlias =
+    matchCourseAlias(candidate.courseName || '') ||
+    matchCourseAlias(candidate.telegramTitle || '') ||
+    (targetCode ? matchCourseAlias(rawCode) : null);
+  if (candAlias) {
+    let bestAliasKey: string | null = null;
+    for (const [key, course] of map.entries()) {
+      const simName = computeCourseNameSimilarity(
+        candidate.courseName || candidate.telegramTitle || rawCode,
+        course.name
+      );
+      const simTg = computeCourseNameSimilarity(
+        candidate.courseName || candidate.telegramTitle || rawCode,
+        course.telegramTitle
+      );
+      if (simName === 1 || simTg === 1) {
+        bestAliasKey = key;
+        break;
+      }
+    }
+    if (bestAliasKey) return bestAliasKey;
+  }
+
+  // 3. Safe substring match on meaningful names (>= 6 chars)
+  if (targetName && targetName.length >= 6) {
     for (const [key, course] of map.entries()) {
       const cName = normalizeTextKey(course.name || '');
-      if (cName && cName.length >= 4 && (cName.includes(targetName) || targetName.includes(cName))) {
+      if (cName && cName.length >= 6 && (cName.includes(targetName) || targetName.includes(cName))) {
         return key;
       }
     }
   }
 
-  return null;
+  // 4. Token-overlap similarity fallback (>= 0.65)
+  let bestKey: string | null = null;
+  let bestScore = 0.65;
+  const queryName = candidate.courseName || candidate.telegramTitle || '';
+  if (queryName) {
+    for (const [key, course] of map.entries()) {
+      const score = Math.max(
+        computeCourseNameSimilarity(queryName, course.name),
+        computeCourseNameSimilarity(queryName, course.telegramTitle)
+      );
+      if (score >= bestScore) {
+        bestScore = score;
+        bestKey = key;
+      }
+    }
+  }
+
+  return bestKey;
 }
 
 function createBaselineCourse(seed: {
@@ -357,9 +424,13 @@ function createBaselineCourse(seed: {
   messageCount?: number;
   dateRange?: string;
 }): CourseDetail {
+  const cleanCode =
+    seed.code && !isGenericCourseCode(seed.code)
+      ? seed.code.toUpperCase()
+      : inferCourseCodeFromName(seed.name || seed.telegramTitle || '', 'MAT');
   return {
     id: seed.id,
-    code: seed.code || seed.id.toUpperCase(),
+    code: cleanCode,
     name: seed.name,
     telegramTitle: seed.telegramTitle || seed.name,
     exportFile: seed.exportFile || '',
@@ -462,15 +533,26 @@ async function resolveCorpusAndGenerate(params: {
     const cleanId =
       seed.courseId && seed.courseId !== 'general'
         ? seed.courseId
-        : slugifyCourseId(seed.courseName || seed.courseCode || 'materia');
-    const prev = previousCourseById.get(cleanId);
+        : matchCourseAlias(seed.courseName || seed.telegramTitle || '')?.canonicalKey ||
+          slugifyCourseId(seed.courseName || seed.courseCode || 'materia');
+    const finalId = courseMap.has(cleanId)
+      ? `${cleanId}-${slugifyCourseId(seed.courseName || seed.courseCode || 'ext').slice(0, 12)}`
+      : cleanId;
+    const prev = previousCourseById.get(finalId);
+    const preferredCode =
+      seed.courseCode && !isGenericCourseCode(seed.courseCode)
+        ? seed.courseCode
+        : prev?.code && !isGenericCourseCode(prev.code)
+          ? prev.code
+          : inferCourseCodeFromName(seed.courseName || seed.telegramTitle || '', 'MAT');
+
     const created = createBaselineCourse({
-      id: cleanId,
-      code: seed.courseCode || prev?.code || cleanId.toUpperCase(),
-      name: seed.courseName || prev?.name || cleanId,
+      id: finalId,
+      code: preferredCode,
+      name: seed.courseName || prev?.name || finalId,
       telegramTitle: seed.telegramTitle || prev?.telegramTitle || seed.courseName,
       exportFile: seed.exportFile || prev?.exportFile || '',
-      messageCount: seed.messageCount || prev?.messageCount || 0,
+      messageCount: 0,
       dateRange: seed.dateRange || prev?.dateRange || '',
     });
     if (prev) {
@@ -482,9 +564,12 @@ async function resolveCorpusAndGenerate(params: {
       created.aiPolicy = prev.aiPolicy || created.aiPolicy;
       created.submissionChannels = [...(prev.submissionChannels || [])];
     }
-    courseMap.set(cleanId, created);
+    courseMap.set(finalId, created);
     return created;
   };
+
+  // Track exact message counts summed across distinct chats assigned to each course
+  const courseMessageTotals = new Map<string, number>();
 
   for (const chat of chats) {
     const target = ensureCourse({
@@ -497,10 +582,18 @@ async function resolveCorpusAndGenerate(params: {
       dateRange: chat.dateRange,
     });
     target.name = pickRicherText(target.name, chat.courseName) || target.name;
-    target.code = chat.courseCode || target.code;
+    if (chat.courseCode && !isGenericCourseCode(chat.courseCode)) {
+      target.code = chat.courseCode.toUpperCase();
+    } else if (isGenericCourseCode(target.code)) {
+      target.code = inferCourseCodeFromName(target.name || chat.telegramTitle, 'MAT');
+    }
     target.telegramTitle = chat.telegramTitle || target.telegramTitle;
-    target.exportFile = chat.filename || target.exportFile;
-    target.messageCount = chat.messageCount || target.messageCount;
+    target.exportFile = target.exportFile || chat.filename || '';
+    courseMessageTotals.set(
+      target.id,
+      (courseMessageTotals.get(target.id) || 0) + (chat.messageCount || 0)
+    );
+    target.messageCount = courseMessageTotals.get(target.id) || target.messageCount;
     target.dateRange = chat.dateRange || target.dateRange;
 
     if (chat.analysis) {
@@ -566,12 +659,16 @@ async function resolveCorpusAndGenerate(params: {
     ]);
   }
 
+  // Enrich ONLY courses already matched to active chats/PDFs/audios.
+  // Never spawn empty 0-message courses for unmatched/archived Moodle enrollments.
   if (hasMoodle) {
     for (const mc of moodle!.courses) {
-      const target = ensureCourse({
+      const matchedId = findMatchingCourseId(courseMap, {
         courseCode: mc.shortname,
         courseName: mc.fullname,
       });
+      if (!matchedId) continue;
+      const target = courseMap.get(matchedId)!;
       target.submissionChannels = dedupeStrings([
         ...target.submissionChannels,
         'UNETI Moodle',
@@ -648,9 +745,17 @@ async function resolveCorpusAndGenerate(params: {
 
   if (hasMoodle) {
     moodle!.events.forEach((ev, mIdx) => {
-      const target = ensureCourse({
+      const matchedId = findMatchingCourseId(courseMap, {
         courseName: ev.courseName,
       });
+      // Create a course entry for an unmatched Moodle event ONLY if it is active/upcoming
+      const isActiveEvent = ev.status !== 'submitted' && ev.status !== 'no_date';
+      if (!matchedId && !isActiveEvent) {
+        return;
+      }
+      const target = matchedId
+        ? courseMap.get(matchedId)!
+        : ensureCourse({ courseName: ev.courseName });
       target.submissionChannels = dedupeStrings([...target.submissionChannels, 'UNETI Moodle']);
       const { isoDate, displayDate } = formatMoodleDueDate(ev.dueAt);
       const desc = (ev.description || '').trim();
@@ -907,15 +1012,27 @@ ${unanalyzedDigest ? `CHATS SIN ANÁLISIS PREVIO:\n${unanalyzedDigest}` : ''}`;
       ? group.sourceMessages.trim()
       : dedupeStrings(referencedCandidates.map((c) => c.sourceRef)).join(' | ');
 
+    const resolvedTitle = (group.title || primaryCand?.title || 'Entrega académica').trim();
+    const resolvedCourseIdFinal = matchedCourse?.id || resolvedCourseId;
+    const baseStableId = buildStableDeadlineId({
+      courseId: resolvedCourseIdFinal,
+      title: resolvedTitle,
+      fallbackKey: validIds[0] || `group_${gIdx}`,
+    });
+    const finalId = finalDeadlines.some((d) => d.id === baseStableId)
+      ? `${baseStableId}_${gIdx}`
+      : baseStableId;
+
     finalDeadlines.push({
-      id:
-        validIds.length > 0
-          ? `dl_${validIds[0]}_${gIdx}`
-          : `dl_group_${gIdx}`,
-      courseId: matchedCourse?.id || resolvedCourseId,
-      courseCode: group.courseCode || matchedCourse?.code || primaryCand?.courseCode || 'GEN',
-      courseName: group.courseName || matchedCourse?.name || primaryCand?.courseName || 'General',
-      title: (group.title || primaryCand?.title || 'Entrega académica').trim(),
+      id: finalId,
+      courseId: resolvedCourseIdFinal,
+      courseCode:
+        (group.courseCode && !isGenericCourseCode(group.courseCode) ? group.courseCode : '') ||
+        matchedCourse?.code ||
+        primaryCand?.courseCode ||
+        inferCourseCodeFromName(group.courseName || matchedCourse?.name || '', 'GEN'),
+      courseName: matchedCourse?.name || group.courseName || primaryCand?.courseName || 'General',
+      title: resolvedTitle,
       dueDate: (group.dueDate || primaryCand?.isoDate || primaryCand?.rawDate || 'Sin fecha').trim(),
       displayDate: (group.displayDate || primaryCand?.displayDate || group.dueDate || 'Sin fecha').trim(),
       severity: normalizeDeadlineSeverity(
@@ -936,10 +1053,20 @@ ${unanalyzedDigest ? `CHATS SIN ANÁLISIS PREVIO:\n${unanalyzedDigest}` : ''}`;
   // Automatically restore any candidate dropped by the AI (Zero-Drop Guarantee)
   for (const cand of candidates) {
     if (seenCandidateIds.has(cand.candidateId)) continue;
-    finalDeadlines.push({
-      id: cand.candidateId,
+    const baseStableId = buildStableDeadlineId({
       courseId: cand.courseId,
-      courseCode: cand.courseCode,
+      title: cand.title,
+      fallbackKey: cand.candidateId,
+    });
+    const finalId = finalDeadlines.some((d) => d.id === baseStableId)
+      ? `${baseStableId}_${cand.candidateId}`
+      : baseStableId;
+    finalDeadlines.push({
+      id: finalId,
+      courseId: cand.courseId,
+      courseCode: isGenericCourseCode(cand.courseCode)
+        ? inferCourseCodeFromName(cand.courseName, 'GEN')
+        : cand.courseCode,
       courseName: cand.courseName,
       title: cand.title,
       dueDate: cand.isoDate || cand.rawDate,

@@ -34,6 +34,10 @@ import {
   formatCanonicalMessages,
   type SenderSummary,
 } from '../lib/telegramNormalizer';
+import {
+  computeCourseNameSimilarity,
+  inferCourseCodeFromName,
+} from '../lib/courseDisplay';
 import { CustomAnalysisResult, StoredChatRecord } from '../types/academic';
 
 interface ChatAnalyzerViewProps {
@@ -106,6 +110,12 @@ function autoMatchChatSlot(
     if (normName && (tTitle.includes(normName) || normName.includes(tTitle))) return chat.id;
     if (normName && (cName.includes(normName) || normName.includes(cName))) return chat.id;
     if (normFile && normalizeText(chat.filename).includes(normFile)) return chat.id;
+    if (
+      computeCourseNameSimilarity(uploadedName, chat.courseName) >= 0.7 ||
+      computeCourseNameSimilarity(uploadedName, chat.telegramTitle) >= 0.7
+    ) {
+      return chat.id;
+    }
   }
 
   const combined = `${normName} ${normFile}`;
@@ -615,7 +625,10 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
           : {
               id: `chat-custom-${baseTs}-${idx}`,
               courseId: `custom-${baseTs}-${idx}`,
-              courseCode: 'EXTRA',
+              courseCode: inferCourseCodeFromName(
+                analysis.courseName || item.telegramTitle,
+                'MAT'
+              ),
               courseName: analysis.courseName || item.telegramTitle,
               telegramTitle: item.telegramTitle,
               filename: item.relativePath || item.filename,
