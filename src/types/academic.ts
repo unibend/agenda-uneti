@@ -93,6 +93,10 @@ export interface CustomAnalysisResult {
   courseName: string;
   professor: string;
   schedule: string;
+  modality?: string;
+  gradingWeights?: Array<{ label: string; weight: string }>;
+  teamPolicy?: string;
+  aiPolicy?: string;
   summary: string;
   deadlines: Array<{
     title: string;
@@ -103,7 +107,9 @@ export interface CustomAnalysisResult {
     sourceMessageIds?: string;
   }>;
   projectRequirements: string[];
+  technicalDeliverables?: string[];
   conflictsOrOpenQuestions: string[];
+  unexportedReferences?: string[];
 }
 
 export interface CorpusCitation {
@@ -133,6 +139,8 @@ export interface StoredChatRecord {
   formattedCorpus: string;
   updatedAt: string;
   isReplaced?: boolean;
+  detectedAdmins?: string[];
+  manualAdminNames?: string[];
   analysis?: CustomAnalysisResult;
 }
 

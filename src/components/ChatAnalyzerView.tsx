@@ -13,6 +13,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Shield,
   Square,
   Trash2,
   Upload,
@@ -29,7 +30,10 @@ import {
   scanAndNormalizeFiles,
   StagedValidChat,
 } from '../lib/folderDropScanner';
-import { formatCanonicalMessages } from '../lib/telegramNormalizer';
+import {
+  formatCanonicalMessages,
+  type SenderSummary,
+} from '../lib/telegramNormalizer';
 import { CustomAnalysisResult, StoredChatRecord } from '../types/academic';
 
 interface ChatAnalyzerViewProps {
@@ -45,6 +49,15 @@ interface ChatAnalyzerViewProps {
 
 type QueueStatus = 'pending' | 'analyzing' | 'stopped' | 'ready' | 'error';
 
+interface ChatSelectionStats {
+  totalMessages: number;
+  selectedMessages: number;
+  adminMessagesCount: number;
+  dateMessagesCount: number;
+  replyChainAddedCount: number;
+  wasTrimmedForBudget: boolean;
+}
+
 interface BatchQueueItem {
   id: string;
   filename: string;
@@ -57,6 +70,10 @@ interface BatchQueueItem {
   dateRange: string;
   formattedCorpus: string;
   stagedChat: StagedValidChat;
+  detectedAdmins: string[];
+  availableSenders: SenderSummary[];
+  manualAdminNames: string[];
+  selectionStats?: ChatSelectionStats;
   status: QueueStatus;
   error?: string;
   analysis?: CustomAnalysisResult;
@@ -146,6 +163,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
   // Active batch queue (analyzing + review before saving)
   const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
   const [expandedDeadlines, setExpandedDeadlines] = useState<Record<string, boolean>>({});
+  const [expandedAdmins, setExpandedAdmins] = useState<Record<string, boolean>>({});
+  const [customAdminDrafts, setCustomAdminDrafts] = useState<Record<string, string>>({});
 
   const dragCounterRef = useRef(0);
   const userStopRequestedRef = useRef(false);
@@ -176,6 +195,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
     setFlaggedReview(null);
     setBatchQueue([]);
     setExpandedDeadlines({});
+    setExpandedAdmins({});
+    setCustomAdminDrafts({});
     setScanSummaryNote('');
     setErrorMsg('');
   };
@@ -238,6 +259,7 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
               chatJson: item.stagedChat.chat,
               filename: item.filename,
               relativePath: item.relativePath,
+              manualAdminNames: item.manualAdminNames,
             }),
           });
 
@@ -246,6 +268,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
             analysis?: CustomAnalysisResult;
             messageCount?: number;
             normalizedChatName?: string;
+            detectedAdmins?: string[];
+            selectionStats?: ChatSelectionStats;
             error?: string;
           } = {};
           try {
@@ -283,6 +307,14 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                     status: 'ready',
                     telegramTitle: resolvedTitle,
                     analysis: data.analysis,
+                    detectedAdmins:
+                      Array.isArray(data.detectedAdmins) && data.detectedAdmins.length > 0
+                        ? data.detectedAdmins
+                        : q.detectedAdmins,
+                    selectionStats: data.selectionStats,
+                    formattedCorpus: formatCanonicalMessages(q.stagedChat.chat.messages, {
+                      manualAdminNames: q.manualAdminNames,
+                    }),
                     targetSlotId: refinedSlot,
                     included: true,
                     error: undefined,
@@ -358,6 +390,9 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
       dateRange: staged.chat.dateRange,
       formattedCorpus: formatCanonicalMessages(staged.chat.messages),
       stagedChat: staged,
+      detectedAdmins: staged.chat.detectedAdmins || [],
+      availableSenders: staged.chat.availableSenders || [],
+      manualAdminNames: [],
       status: 'pending',
       targetSlotId: autoMatchChatSlot(
         staged.chat.name,
@@ -573,6 +608,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
               formattedCorpus: item.formattedCorpus,
               updatedAt: now,
               isReplaced: true,
+              detectedAdmins: item.detectedAdmins,
+              manualAdminNames: item.manualAdminNames,
               analysis,
             }
           : {
@@ -588,6 +625,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
               formattedCorpus: item.formattedCorpus,
               updatedAt: now,
               isReplaced: false,
+              detectedAdmins: item.detectedAdmins,
+              manualAdminNames: item.manualAdminNames,
               analysis,
             };
 
@@ -606,6 +645,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
       );
       setBatchQueue([]);
       setExpandedDeadlines({});
+      setExpandedAdmins({});
+      setCustomAdminDrafts({});
       setScanSummaryNote('');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo guardar el lote de chats.');
@@ -616,6 +657,53 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
 
   const toggleItemDeadlines = (id: string) => {
     setExpandedDeadlines((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const toggleItemAdmins = (id: string) => {
+    setExpandedAdmins((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const toggleManualAdmin = (itemId: string, senderName: string) => {
+    setBatchQueue((prev) =>
+      prev.map((q) => {
+        if (q.id !== itemId) return q;
+        const exists = q.manualAdminNames.some(
+          (n) => n.toLowerCase() === senderName.toLowerCase()
+        );
+        const nextManual = exists
+          ? q.manualAdminNames.filter((n) => n.toLowerCase() !== senderName.toLowerCase())
+          : [...q.manualAdminNames, senderName];
+        return {
+          ...q,
+          manualAdminNames: nextManual,
+          formattedCorpus: formatCanonicalMessages(q.stagedChat.chat.messages, {
+            manualAdminNames: nextManual,
+          }),
+        };
+      })
+    );
+  };
+
+  const addCustomManualAdmin = (itemId: string) => {
+    const raw = (customAdminDrafts[itemId] || '').trim();
+    if (!raw) return;
+    setBatchQueue((prev) =>
+      prev.map((q) => {
+        if (q.id !== itemId) return q;
+        if (q.manualAdminNames.some((n) => n.toLowerCase() === raw.toLowerCase())) {
+          return q;
+        }
+        const nextManual = [...q.manualAdminNames, raw];
+        return {
+          ...q,
+          manualAdminNames: nextManual,
+          formattedCorpus: formatCanonicalMessages(q.stagedChat.chat.messages, {
+            manualAdminNames: nextManual,
+          }),
+        };
+      })
+    );
+    setCustomAdminDrafts((prev) => ({ ...prev, [itemId]: '' }));
   };
 
   const updateItemSlot = (id: string, slotId: string) => {
@@ -1009,9 +1097,126 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                         {item.analysis?.courseName || item.telegramTitle}
                       </h4>
 
+                      {/* Unboxed admin & signal metadata + optional manual admin selector */}
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B] tabular-nums dark:text-[#94A3B8]">
+                        <span>
+                          {item.detectedAdmins.length} admin(s) detectado(s)
+                        </span>
+                        {item.manualAdminNames.length > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-[#2563EB] dark:text-[#60A5FA]">
+                              +{item.manualAdminNames.length} manual(es)
+                            </span>
+                          </>
+                        )}
+                        {item.selectionStats && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {item.selectionStats.selectedMessages} mensajes clave
+                              {item.selectionStats.replyChainAddedCount > 0
+                                ? ` (+${item.selectionStats.replyChainAddedCount} respuestas raíz)`
+                                : ''}
+                            </span>
+                          </>
+                        )}
+                        <span aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          onClick={() => toggleItemAdmins(item.id)}
+                          className="inline-flex items-center gap-1 whitespace-nowrap font-medium text-[#2563EB] hover:underline dark:text-[#60A5FA]"
+                        >
+                          <Shield className="h-3 w-3" />
+                          <span>
+                            {expandedAdmins[item.id] ? 'Ocultar admins' : 'Admins (opcional)'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {expandedAdmins[item.id] && (
+                        <div className="mt-2 space-y-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs dark:border-[#334155] dark:bg-[#0F172A]">
+                          <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                            Los admins detectados automáticamente se priorizan siempre. Marca o agrega nombres adicionales (ej. el docente) y pulsa Reintentar/Reanalizar si ya se procesó.
+                          </p>
+
+                          {item.availableSenders.length > 0 && (
+                            <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+                              {item.availableSenders.slice(0, 30).map((sender) => {
+                                const isManual = item.manualAdminNames.some(
+                                  (n) => n.toLowerCase() === sender.name.toLowerCase()
+                                );
+                                const checked = sender.isAutoAdmin || isManual;
+                                return (
+                                  <button
+                                    key={`${sender.name}-${sender.fromId || ''}`}
+                                    type="button"
+                                    disabled={sender.isAutoAdmin || analyzingBatch || savingBatch}
+                                    onClick={() => toggleManualAdmin(item.id, sender.name)}
+                                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-80 ${
+                                      checked
+                                        ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8] dark:border-[#3B82F6] dark:bg-[#172554]/60 dark:text-[#93C5FD]'
+                                        : 'border-[#CBD5E1] bg-white text-[#334155] hover:bg-[#F1F5F9] dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#CBD5E1] dark:hover:bg-[#334155]'
+                                    }`}
+                                  >
+                                    <span>{sender.name}</span>
+                                    <span className="font-mono text-[10px] opacity-75">
+                                      {sender.isAutoAdmin
+                                        ? 'auto'
+                                        : `${sender.messageCount}`}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <input
+                              type="text"
+                              value={customAdminDrafts[item.id] || ''}
+                              onChange={(e) =>
+                                setCustomAdminDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value,
+                                }))
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  addCustomManualAdmin(item.id);
+                                }
+                              }}
+                              disabled={analyzingBatch || savingBatch}
+                              placeholder="Agregar nombre o ID manual (ej. Prof. Pérez)"
+                              className="min-w-[200px] flex-1 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9] dark:placeholder:text-[#64748B]"
+                            />
+                            <button
+                              type="button"
+                              disabled={analyzingBatch || savingBatch}
+                              onClick={() => addCustomManualAdmin(item.id)}
+                              className="whitespace-nowrap shrink-0 rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-50 dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#F1F5F9]"
+                            >
+                              Agregar
+                            </button>
+                            {item.status === 'ready' && !analyzingBatch && (
+                              <button
+                                type="button"
+                                disabled={savingBatch}
+                                onClick={() => void handleRetryItem(item.id)}
+                                className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                <span>Reanalizar chat</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
                       {item.status === 'ready' && item.analysis && (
                         <>
-                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#475569] dark:text-[#94A3B8]">
+                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#475569] dark:text-[#94A3B8]">
                             <span>
                               Docente:{' '}
                               <strong className="text-[#0F172A] dark:text-[#F1F5F9]">
@@ -1020,6 +1225,12 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                             </span>
                             <span aria-hidden="true">·</span>
                             <span>Horario: {item.analysis.schedule || 'No especificado'}</span>
+                            {item.analysis.modality && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Modalidad: {item.analysis.modality}</span>
+                              </>
+                            )}
                             <span aria-hidden="true">·</span>
                             <span className="font-mono tabular-nums">
                               {deadlines.length} fecha(s) límite
@@ -1030,7 +1241,10 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                             {item.analysis.summary}
                           </p>
 
-                          {deadlines.length > 0 && (
+                          {(deadlines.length > 0 ||
+                            (item.analysis.gradingWeights && item.analysis.gradingWeights.length > 0) ||
+                            item.analysis.teamPolicy ||
+                            item.analysis.aiPolicy) && (
                             <button
                               type="button"
                               onClick={() => toggleItemDeadlines(item.id)}
@@ -1043,14 +1257,48 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                               )}
                               <span>
                                 {isExpanded
-                                  ? 'Ocultar fechas límite detectadas'
-                                  : `Ver ${deadlines.length} fecha(s) límite detectadas`}
+                                  ? 'Ocultar detalles extraídos'
+                                  : `Ver ${deadlines.length} fecha(s) límite y reglas`}
                               </span>
                             </button>
                           )}
 
-                          {isExpanded && deadlines.length > 0 && (
+                          {isExpanded && (
                             <div className="mt-2 divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] bg-[#F8FAFC] dark:divide-[#1F2937] dark:border-[#334155] dark:bg-[#0F172A]">
+                              {(item.analysis.teamPolicy ||
+                                item.analysis.aiPolicy ||
+                                (item.analysis.gradingWeights &&
+                                  item.analysis.gradingWeights.length > 0)) && (
+                                <div className="space-y-1 p-3 text-xs text-[#334155] dark:text-[#CBD5E1]">
+                                  {item.analysis.gradingWeights &&
+                                    item.analysis.gradingWeights.length > 0 && (
+                                      <div>
+                                        <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                                          Evaluación:{' '}
+                                        </span>
+                                        {item.analysis.gradingWeights
+                                          .map((g) => `${g.label} (${g.weight})`)
+                                          .join(' · ')}
+                                      </div>
+                                    )}
+                                  {item.analysis.teamPolicy && (
+                                    <div>
+                                      <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                                        Equipos:{' '}
+                                      </span>
+                                      {item.analysis.teamPolicy}
+                                    </div>
+                                  )}
+                                  {item.analysis.aiPolicy && (
+                                    <div>
+                                      <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                                        Política de IA:{' '}
+                                      </span>
+                                      {item.analysis.aiPolicy}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                               {deadlines.map((d, idx) => (
                                 <div key={idx} className="p-3 text-xs">
                                   <div className="flex flex-wrap items-center justify-between gap-2">

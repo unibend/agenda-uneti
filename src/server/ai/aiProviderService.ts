@@ -44,6 +44,8 @@ interface ParsedAiError {
   apiStatus?: string;
   rawMessage: string;
   isTransient: boolean;
+  isRateLimit: boolean;
+  retryAfterMs?: number;
   isTimeout: boolean;
   isAuthError: boolean;
   isInvalidArg: boolean;
@@ -53,17 +55,56 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseRetryAfterHeader(headerVal: string | null): number | undefined {
+  if (!headerVal) return undefined;
+  const trimmed = headerVal.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(90_000, Math.max(2_000, Math.ceil(seconds * 1000)));
+  }
+  const targetMs = Date.parse(trimmed);
+  if (!Number.isNaN(targetMs)) {
+    const diff = targetMs - Date.now();
+    if (diff > 0) {
+      return Math.min(90_000, Math.max(2_000, diff));
+    }
+  }
+  return undefined;
+}
+
+function parseRetryDelaySecondsFromText(text: string): number | undefined {
+  const match =
+    /(?:retry(?:\s+after|\s+in|Delay["']?\s*:\s*["']?)|try again in)\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|second|seconds)?/i.exec(
+      text
+    );
+  if (!match) return undefined;
+  const val = Number(match[1]);
+  if (!Number.isFinite(val) || val <= 0) return undefined;
+  const unit = (match[2] || 's').toLowerCase();
+  const ms = unit === 'ms' ? val : val * 1000;
+  return Math.min(90_000, Math.max(2_000, Math.ceil(ms)));
+}
+
 function parseAiError(err: unknown): ParsedAiError {
   const rawMessage = err instanceof Error ? err.message : String(err || '');
   let status: number | undefined;
   let apiStatus: string | undefined;
   let nestedMessage = rawMessage;
+  let retryAfterMs: number | undefined;
 
   if (err && typeof err === 'object') {
-    const anyErr = err as { status?: number; code?: number; statusCode?: number };
+    const anyErr = err as {
+      status?: number;
+      code?: number;
+      statusCode?: number;
+      retryAfterMs?: number;
+    };
     if (typeof anyErr.status === 'number') status = anyErr.status;
     else if (typeof anyErr.statusCode === 'number') status = anyErr.statusCode;
     else if (typeof anyErr.code === 'number') status = anyErr.code;
+    if (typeof anyErr.retryAfterMs === 'number' && Number.isFinite(anyErr.retryAfterMs)) {
+      retryAfterMs = anyErr.retryAfterMs;
+    }
   }
 
   // Extract JSON payload embedded inside SDK error messages if present
@@ -71,7 +112,7 @@ function parseAiError(err: unknown): ParsedAiError {
   if (jsonStart >= 0) {
     try {
       const parsed = JSON.parse(rawMessage.slice(jsonStart)) as {
-        error?: { code?: number; message?: string; status?: string };
+        error?: { code?: number; message?: string; status?: string; details?: unknown };
         code?: number;
         message?: string;
         status?: string;
@@ -82,9 +123,16 @@ function parseAiError(err: unknown): ParsedAiError {
       if (typeof inner.message === 'string' && inner.message) {
         nestedMessage = inner.message;
       }
+      if (!retryAfterMs && 'details' in inner && inner.details) {
+        retryAfterMs = parseRetryDelaySecondsFromText(JSON.stringify(inner.details));
+      }
     } catch {
       // Ignore partial JSON
     }
+  }
+
+  if (!retryAfterMs) {
+    retryAfterMs = parseRetryDelaySecondsFromText(`${rawMessage} ${nestedMessage}`);
   }
 
   const lower = `${rawMessage} ${nestedMessage}`.toLowerCase();
@@ -116,9 +164,16 @@ function parseAiError(err: unknown): ParsedAiError {
 
   const isInvalidArg = status === 400 && !isTimeout;
 
+  const isRateLimit =
+    status === 429 ||
+    apiStatus === 'RESOURCE_EXHAUSTED' ||
+    lower.includes('rate limit') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('too many requests');
+
   const isTransient =
     isTimeout ||
-    status === 429 ||
+    isRateLimit ||
     status === 500 ||
     status === 502 ||
     status === 503 ||
@@ -129,7 +184,6 @@ function parseAiError(err: unknown): ParsedAiError {
     lower.includes('high demand') ||
     lower.includes('overloaded') ||
     lower.includes('temporarily unavailable') ||
-    lower.includes('rate limit') ||
     lower.includes('econnreset') ||
     lower.includes('econnrefused') ||
     lower.includes('fetch failed') ||
@@ -140,6 +194,8 @@ function parseAiError(err: unknown): ParsedAiError {
     apiStatus,
     rawMessage: nestedMessage || rawMessage,
     isTransient,
+    isRateLimit,
+    retryAfterMs,
     isTimeout,
     isAuthError,
     isInvalidArg,
@@ -204,6 +260,59 @@ export function computeExecutionPlanModels(runtime: {
   }
 
   return plan;
+}
+
+async function waitBeforeRetry(params: {
+  parsedErr: ParsedAiError;
+  attemptIndex: number;
+  switchingModel: boolean;
+  currentModel: string;
+  currentAttempt: number;
+  maxAttempts: number;
+  provider: AiProviderKind;
+  cooldownMode: 'background' | 'interactive';
+  onProgress?: (event: AiProgressEvent) => void | Promise<void>;
+}): Promise<void> {
+  const {
+    parsedErr,
+    attemptIndex,
+    switchingModel,
+    currentModel,
+    currentAttempt,
+    maxAttempts,
+    provider,
+    cooldownMode,
+    onProgress,
+  } = params;
+
+  if (parsedErr.isRateLimit && !switchingModel) {
+    const waitMs =
+      cooldownMode === 'background'
+        ? parsedErr.retryAfterMs
+          ? Math.min(75_000, Math.max(20_000, parsedErr.retryAfterMs + 1_500))
+          : Math.min(60_000, 25_000 + attemptIndex * 15_000)
+        : Math.min(12_000, parsedErr.retryAfterMs ?? 6_000);
+
+    let remainingMs = waitMs;
+    while (remainingMs > 0) {
+      const remainingSec = Math.ceil(remainingMs / 1000);
+      await onProgress?.({
+        attempt: currentAttempt,
+        maxAttempts,
+        model: currentModel,
+        provider,
+        stage: `Límite de cuota (429) en ${currentModel}. Esperando ${remainingSec}s para reiniciar ventana antes del siguiente intento...`,
+      });
+      const stepMs = Math.min(remainingMs, 5_000);
+      await sleep(stepMs);
+      remainingMs -= stepMs;
+    }
+    return;
+  }
+
+  const baseDelay = switchingModel ? 1200 : 2500 * Math.pow(1.5, Math.min(attemptIndex, 3));
+  const jitter = Math.floor(Math.random() * 600);
+  await sleep(baseDelay + jitter);
 }
 
 function isPrivateOrBlockedIp(ip: string): boolean {
@@ -380,7 +489,7 @@ export async function resolveUserAiRuntime(uid: string): Promise<ResolvedAiRunti
   const resolvedGeminiKey = resolveGeminiKeyWithPolicy(geminiKey);
   return {
     provider: 'gemini',
-    model: config.geminiModel || 'gemini-4-hydrogen',
+    model: config.geminiModel || 'gemini-helium',
     geminiKey: resolvedGeminiKey,
     openAiKey,
     openAiBaseUrl: config.openAiBaseUrl || '',
@@ -401,6 +510,7 @@ export async function generateStructuredJson<T>(params: {
   jsonShapeHint?: string;
   thinkingDepth?: 'low' | 'medium';
   attemptTimeoutMs?: number;
+  rateLimitCooldownMode?: 'background' | 'interactive';
   onProgress?: (event: AiProgressEvent) => void | Promise<void>;
 }): Promise<{ data: T; model: string; provider: AiProviderKind }> {
   const runtime = await resolveUserAiRuntime(params.uid);
@@ -411,6 +521,7 @@ export async function generateStructuredJson<T>(params: {
       : undefined);
 
   const timeoutMs = params.attemptTimeoutMs ?? 90_000;
+  const cooldownMode = params.rateLimitCooldownMode ?? 'interactive';
 
   if (runtime.provider === 'gemini') {
     const ai = createGeminiClient(runtime.geminiKey);
@@ -516,10 +627,17 @@ export async function generateStructuredJson<T>(params: {
 
         if (idx < plan.length - 1) {
           const nextModel = plan[idx + 1];
-          const switchingModel = nextModel !== modelName;
-          const baseDelay = switchingModel ? 1200 : 2500 * Math.pow(1.5, Math.min(idx, 3));
-          const jitter = Math.floor(Math.random() * 600);
-          await sleep(baseDelay + jitter);
+          await waitBeforeRetry({
+            parsedErr,
+            attemptIndex: idx,
+            switchingModel: nextModel !== modelName,
+            currentModel: modelName,
+            currentAttempt: attemptNum,
+            maxAttempts: plan.length,
+            provider: 'gemini',
+            cooldownMode,
+            onProgress: params.onProgress,
+          });
         }
       }
     }
@@ -618,8 +736,9 @@ export async function generateStructuredJson<T>(params: {
         const errText = await response.text().catch(() => '');
         const err = new Error(
           `El proveedor OpenAI-compatible respondió ${response.status}: ${errText.slice(0, 260) || response.statusText}`
-        ) as Error & { status?: number };
+        ) as Error & { status?: number; retryAfterMs?: number };
         err.status = response.status;
+        err.retryAfterMs = parseRetryAfterHeader(response.headers.get('retry-after'));
         throw err;
       }
 
@@ -646,9 +765,17 @@ export async function generateStructuredJson<T>(params: {
       }
       if (idx < openAiPlan.length - 1) {
         const nextModel = openAiPlan[idx + 1];
-        const switchingModel = nextModel !== modelName;
-        const baseDelay = switchingModel ? 1200 : 2000 * Math.pow(1.4, Math.min(idx, 3));
-        await sleep(baseDelay + Math.floor(Math.random() * 600));
+        await waitBeforeRetry({
+          parsedErr,
+          attemptIndex: idx,
+          switchingModel: nextModel !== modelName,
+          currentModel: modelName,
+          currentAttempt: attempt,
+          maxAttempts: openAiPlan.length,
+          provider: 'openai-compatible',
+          cooldownMode,
+          onProgress: params.onProgress,
+        });
       }
     }
   }

@@ -167,7 +167,7 @@ function createDefaultUserConfig(uid: string, email = ''): UserConfigDocument {
     userId: uid,
     email,
     aiProvider: 'gemini',
-    geminiModel: 'gemini-4-hydrogen',
+    geminiModel: 'gemini-helium',
     openAiBaseUrl: '',
     openAiModel: '',
     aiSameModelRetries: 2,
@@ -200,7 +200,7 @@ function createDefaultUserConfig(uid: string, email = ''): UserConfigDocument {
 export function buildPublicConfigSummary(doc: UserConfigDocument): PublicUserConfigSummary {
   return {
     aiProvider: doc.aiProvider,
-    geminiModel: doc.geminiModel || 'gemini-4-hydrogen',
+    geminiModel: doc.geminiModel || 'gemini-helium',
     openAiBaseUrl: doc.openAiBaseUrl || '',
     openAiModel: doc.openAiModel || '',
     aiSameModelRetries: clampRetryCount(doc.aiSameModelRetries, 2),

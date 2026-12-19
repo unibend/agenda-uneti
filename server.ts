@@ -16,8 +16,8 @@ import type {
   VoiceNoteItem,
 } from './src/types/academic.ts';
 import {
-  formatCanonicalMessages,
   normalizeTelegramExport,
+  selectSignalMessagesAndFormat,
 } from './src/lib/telegramNormalizer.ts';
 import {
   AiConfigurationError,
@@ -842,6 +842,7 @@ async function startServer() {
         uid,
         prompt: promptParts,
         geminiSchema: pdfSchema,
+        thinkingDepth: 'medium',
         inlineMedia: shouldSendInlineMedia
           ? { mimeType: resolvedMime, data: base64Data! }
           : undefined,
@@ -918,10 +919,11 @@ async function startServer() {
 
   app.post('/api/analyze-export', requireFirebaseAuth, async (req, res) => {
     try {
-      const { chatJson, filename, relativePath } = req.body as {
+      const { chatJson, filename, relativePath, manualAdminNames } = req.body as {
         chatJson?: unknown;
         filename?: string;
         relativePath?: string;
+        manualAdminNames?: string[];
       };
       const normalized = normalizeTelegramExport(chatJson, { filename, relativePath });
       if (!normalized.ok) {
@@ -931,8 +933,16 @@ async function startServer() {
       }
 
       const canonicalChat = normalized.chat;
-      const formattedMessages = formatCanonicalMessages(canonicalChat.messages, {
-        maxMessages: 260,
+      const cleanManualAdmins = Array.isArray(manualAdminNames)
+        ? manualAdminNames
+            .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+            .map((n) => n.trim().slice(0, 120))
+        : [];
+
+      const selection = selectSignalMessagesAndFormat(canonicalChat.messages, {
+        manualAdminNames: cleanManualAdmins,
+        maxChars: 65_000,
+        recentTailCount: 120,
       });
 
       const exportSchema: Schema = {
@@ -941,6 +951,20 @@ async function startServer() {
           courseName: { type: Type.STRING },
           professor: { type: Type.STRING },
           schedule: { type: Type.STRING },
+          modality: { type: Type.STRING },
+          gradingWeights: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                label: { type: Type.STRING },
+                weight: { type: Type.STRING },
+              },
+              required: ['label', 'weight'],
+            },
+          },
+          teamPolicy: { type: Type.STRING },
+          aiPolicy: { type: Type.STRING },
           summary: { type: Type.STRING },
           deadlines: {
             type: Type.ARRAY,
@@ -954,29 +978,61 @@ async function startServer() {
                 requirements: { type: Type.STRING },
                 sourceMessageIds: { type: Type.STRING },
               },
-              required: ['title', 'dueDate', 'status', 'submissionChannel', 'requirements'],
+              required: [
+                'title',
+                'dueDate',
+                'status',
+                'submissionChannel',
+                'requirements',
+                'sourceMessageIds',
+              ],
             },
           },
           projectRequirements: { type: Type.ARRAY, items: { type: Type.STRING } },
+          technicalDeliverables: { type: Type.ARRAY, items: { type: Type.STRING } },
           conflictsOrOpenQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+          unexportedReferences: { type: Type.ARRAY, items: { type: Type.STRING } },
         },
         required: [
           'courseName',
           'professor',
           'schedule',
+          'modality',
+          'gradingWeights',
+          'teamPolicy',
+          'aiPolicy',
           'summary',
           'deadlines',
           'projectRequirements',
+          'technicalDeliverables',
           'conflictsOrOpenQuestions',
+          'unexportedReferences',
         ],
       };
 
+      const adminNote =
+        selection.effectiveAdminNames.length > 0
+          ? `Los mensajes marcados con [ADMIN] corresponden a administradores del grupo o docentes (${selection.effectiveAdminNames.join(', ')}); dales máxima prioridad ante contradicciones con otros estudiantes. `
+          : '';
+
       const aiResponse = await generateStructuredJson({
         uid: req.authUser!.uid,
-        prompt: `Analiza la siguiente exportación de chat de Telegram de una materia universitaria (${canonicalChat.name || 'Curso'}) y extrae todas las fechas límite, entregas, requisitos de proyecto, reglas de equipos, canales de entrega y conflictos o dudas abiertas. Incluye la información proveniente de temas (foros), encuestas, archivos adjuntos y eventos de servicio relevantes. Responde en español con máxima precisión basada únicamente en los mensajes.\n\nMENSAJES:\n${formattedMessages.slice(0, 65000)}`,
+        thinkingDepth: 'medium',
+        prompt: `Analiza la siguiente exportación curada de chat de Telegram de una materia universitaria (${canonicalChat.name || 'Curso'}). ${adminNote}Los mensajes marcados con [FIJADO] son avisos fijados y se incluyen las cadenas completas de respuesta (resp. #ID) hasta el mensaje raíz para preservar el contexto exacto.
+
+Extrae con máxima precisión (basado únicamente en los mensajes):
+- courseName, professor, schedule, modality (presencial, virtual o mixta).
+- gradingWeights: plan de evaluación con etiqueta y porcentaje/puntos.
+- teamPolicy (individual, parejas, grupos y tamaño) y aiPolicy (reglas sobre uso de IA si se mencionan).
+- summary: resumen fiel del estado del curso.
+- deadlines: TODAS las entregas, exámenes, prórrogas, cambios de fecha o cierres. Incluye siempre sourceMessageIds con los #ID exactos de respaldo. Si un mensaje posterior o de [ADMIN] cambia una fecha, conserva la fecha vigente y anota el cambio en requirements.
+- projectRequirements y technicalDeliverables.
+- conflictsOrOpenQuestions y unexportedReferences (PDFs, notas de voz .ogg o enlaces mencionados que no estén adjuntos/exportados).
+
+Responde íntegramente en español.\n\nMENSAJES (${selection.selectedMessages} seleccionados de ${selection.totalMessages} totales):\n${selection.formattedText}`,
         geminiSchema: exportSchema,
         jsonShapeHint:
-          '{"courseName": string, "professor": string, "schedule": string, "summary": string, "deadlines": [{"title": string, "dueDate": string, "status": string, "submissionChannel": string, "requirements": string, "sourceMessageIds": string}], "projectRequirements": string[], "conflictsOrOpenQuestions": string[]}',
+          '{"courseName": string, "professor": string, "schedule": string, "modality": string, "gradingWeights": [{"label": string, "weight": string}], "teamPolicy": string, "aiPolicy": string, "summary": string, "deadlines": [{"title": string, "dueDate": string, "status": string, "submissionChannel": string, "requirements": string, "sourceMessageIds": string}], "projectRequirements": string[], "technicalDeliverables": string[], "conflictsOrOpenQuestions": string[], "unexportedReferences": string[]}',
       });
 
       return res.json({
@@ -984,6 +1040,15 @@ async function startServer() {
         messageCount: canonicalChat.messages.length,
         normalizedChatName: canonicalChat.name,
         sourceFormat: canonicalChat.sourceFormat,
+        detectedAdmins: selection.effectiveAdminNames,
+        selectionStats: {
+          totalMessages: selection.totalMessages,
+          selectedMessages: selection.selectedMessages,
+          adminMessagesCount: selection.adminMessagesCount,
+          dateMessagesCount: selection.dateMessagesCount,
+          replyChainAddedCount: selection.replyChainAddedCount,
+          wasTrimmedForBudget: selection.wasTrimmedForBudget,
+        },
         model: aiResponse.model,
         provider: aiResponse.provider,
       });

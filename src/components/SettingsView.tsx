@@ -87,7 +87,8 @@ interface SettingsViewProps {
 const LOCKED_UNETI_URL = 'https://www.uneti.edu.ve/campus';
 
 const GEMINI_MODEL_OPTIONS = [
-  { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Predeterminado)' },
+  { value: 'gemini-helium', label: 'gemini-helium (Predeterminado)' },
+  { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Estable)' },
   { value: 'gemini-4-neon', label: 'gemini-4-neon (Alta capacidad)' },
   { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Ligero)' },
 ];
@@ -128,7 +129,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // AI & STT state
   const [aiProvider, setAiProvider] = useState<AiProviderKind>('gemini');
-  const [geminiModel, setGeminiModel] = useState('gemini-4-hydrogen');
+  const [geminiModel, setGeminiModel] = useState('gemini-helium');
   const [geminiKey, setGeminiKey] = useState('');
   const [openAiBaseUrl, setOpenAiBaseUrl] = useState('');
   const [openAiModel, setOpenAiModel] = useState('');
@@ -206,7 +207,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setAutoConnectServer(config.preferences.autoConnectServer !== false);
 
     setAiProvider(config.aiProvider || 'gemini');
-    setGeminiModel(config.geminiModel || 'gemini-4-hydrogen');
+    setGeminiModel(config.geminiModel || 'gemini-helium');
     setOpenAiBaseUrl(config.openAiBaseUrl || '');
     setOpenAiModel(config.openAiModel || '');
     setAiSameModelRetries(

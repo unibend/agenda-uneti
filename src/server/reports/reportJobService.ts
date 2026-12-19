@@ -3,6 +3,9 @@ import crypto from 'node:crypto';
 import type {
   AcademicReportState,
   CourseDetail,
+  DeadlineItem,
+  DeadlineSeverity,
+  MoodleUpcomingEvent,
   ReportJobSummary,
   StoredChatRecord,
   StoredPdfRecord,
@@ -49,102 +52,47 @@ const memoryJobsByUser = new Map<string, MemoryJobEntry>();
 const memoryJobsById = new Map<string, MemoryJobEntry>();
 const activeJobPromises = new Map<string, Promise<void>>();
 
-const REPORT_SCHEMA: Schema = {
+const MERGED_DEADLINE_GROUP_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    candidateIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+    courseId: { type: Type.STRING },
+    courseCode: { type: Type.STRING },
+    courseName: { type: Type.STRING },
+    title: { type: Type.STRING },
+    dueDate: { type: Type.STRING },
+    displayDate: { type: Type.STRING },
+    severity: { type: Type.STRING },
+    submissionChannel: { type: Type.STRING },
+    modality: { type: Type.STRING },
+    weight: { type: Type.STRING },
+    requirements: { type: Type.ARRAY, items: { type: Type.STRING } },
+    discrepancyNote: { type: Type.STRING },
+    sourceMessages: { type: Type.STRING },
+  },
+  required: [
+    'candidateIds',
+    'courseId',
+    'courseCode',
+    'courseName',
+    'title',
+    'dueDate',
+    'displayDate',
+    'severity',
+    'submissionChannel',
+    'modality',
+    'requirements',
+    'sourceMessages',
+  ],
+};
+
+const REPORT_RECONCILIATION_SCHEMA: Schema = {
   type: Type.OBJECT,
   properties: {
     executiveSummary: { type: Type.STRING },
-    deadlines: {
+    mergedDeadlineGroups: {
       type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          id: { type: Type.STRING },
-          courseId: { type: Type.STRING },
-          courseCode: { type: Type.STRING },
-          courseName: { type: Type.STRING },
-          title: { type: Type.STRING },
-          dueDate: { type: Type.STRING },
-          displayDate: { type: Type.STRING },
-          severity: { type: Type.STRING },
-          submissionChannel: { type: Type.STRING },
-          modality: { type: Type.STRING },
-          weight: { type: Type.STRING },
-          requirements: { type: Type.ARRAY, items: { type: Type.STRING } },
-          discrepancyNote: { type: Type.STRING },
-          sourceMessages: { type: Type.STRING },
-        },
-        required: [
-          'id',
-          'courseId',
-          'courseCode',
-          'courseName',
-          'title',
-          'dueDate',
-          'displayDate',
-          'severity',
-          'submissionChannel',
-          'modality',
-          'requirements',
-          'sourceMessages',
-        ],
-      },
-    },
-    courses: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          id: { type: Type.STRING },
-          code: { type: Type.STRING },
-          name: { type: Type.STRING },
-          telegramTitle: { type: Type.STRING },
-          exportFile: { type: Type.STRING },
-          messageCount: { type: Type.INTEGER },
-          dateRange: { type: Type.STRING },
-          professor: { type: Type.STRING },
-          schedule: { type: Type.STRING },
-          scheduleChangeNote: { type: Type.STRING },
-          modality: { type: Type.STRING },
-          gradingWeights: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                label: { type: Type.STRING },
-                weight: { type: Type.STRING },
-              },
-              required: ['label', 'weight'],
-            },
-          },
-          teamPolicy: { type: Type.STRING },
-          submissionChannels: { type: Type.ARRAY, items: { type: Type.STRING } },
-          aiPolicy: { type: Type.STRING },
-          projectRequirements: { type: Type.ARRAY, items: { type: Type.STRING } },
-          technicalDeliverables: { type: Type.ARRAY, items: { type: Type.STRING } },
-          openQuestionsAndRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
-          unexportedReferences: { type: Type.ARRAY, items: { type: Type.STRING } },
-        },
-        required: [
-          'id',
-          'code',
-          'name',
-          'telegramTitle',
-          'exportFile',
-          'messageCount',
-          'dateRange',
-          'professor',
-          'schedule',
-          'modality',
-          'gradingWeights',
-          'teamPolicy',
-          'submissionChannels',
-          'aiPolicy',
-          'projectRequirements',
-          'technicalDeliverables',
-          'openQuestionsAndRisks',
-          'unexportedReferences',
-        ],
-      },
+      items: MERGED_DEADLINE_GROUP_SCHEMA,
     },
     discrepancies: {
       type: Type.ARRAY,
@@ -192,15 +140,244 @@ const REPORT_SCHEMA: Schema = {
         ],
       },
     },
+    courseNotes: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          courseId: { type: Type.STRING },
+          scheduleChangeNote: { type: Type.STRING },
+          extraSubmissionChannels: { type: Type.ARRAY, items: { type: Type.STRING } },
+          extraOpenRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
+          extraUnexportedReferences: { type: Type.ARRAY, items: { type: Type.STRING } },
+        },
+        required: ['courseId'],
+      },
+    },
   },
   required: [
     'executiveSummary',
-    'deadlines',
-    'courses',
+    'mergedDeadlineGroups',
     'discrepancies',
     'missingArtifacts',
   ],
 };
+
+interface DeadlineCandidate {
+  candidateId: string;
+  sourceType: 'chat' | 'pdf' | 'moodle';
+  courseId: string;
+  courseCode: string;
+  courseName: string;
+  title: string;
+  rawDate: string;
+  isoDate: string | null;
+  moodleIsoDate?: string | null;
+  displayDate: string;
+  severity: DeadlineSeverity;
+  submissionChannel: string;
+  modality: string;
+  requirements: string[];
+  sourceRef: string;
+  moodleStatus?: string;
+  moodleSubmissionStatus?: string;
+}
+
+interface MergedDeadlineGroup extends Omit<DeadlineItem, 'id' | 'severity'> {
+  candidateIds?: string[];
+  severity?: string;
+}
+
+interface ReconciliationCourseNote {
+  courseId: string;
+  scheduleChangeNote?: string;
+  extraSubmissionChannels?: string[];
+  extraOpenRisks?: string[];
+  extraUnexportedReferences?: string[];
+}
+
+function normalizeTextKey(input: string): string {
+  return input
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function slugifyCourseId(input: string): string {
+  const slug = input
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'materia-sin-nombre';
+}
+
+function pickRicherText(current: string | undefined, incoming: string | undefined): string {
+  const cur = (current || '').trim();
+  const inc = (incoming || '').trim();
+  const isPlaceholder = (val: string) =>
+    !val ||
+    /^(n\/a|ninguno|ninguna|sin definir|no especificado|no especificada|por confirmar|desconocido|tbd|-)$/i.test(
+      val
+    );
+  if (isPlaceholder(inc)) return cur;
+  if (isPlaceholder(cur)) return inc;
+  return inc.length >= cur.length ? inc : cur;
+}
+
+function dedupeStrings(items: Array<string | undefined | null>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const cleaned = (raw || '').trim();
+    if (!cleaned) continue;
+    const key = normalizeTextKey(cleaned);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function dedupeGradingWeights(
+  items: Array<{ label: string; weight: string }>
+): Array<{ label: string; weight: string }> {
+  const byLabel = new Map<string, { label: string; weight: string }>();
+  for (const item of items) {
+    const label = (item?.label || '').trim();
+    const weight = (item?.weight || '').trim();
+    if (!label && !weight) continue;
+    const key = normalizeTextKey(`${label}:${weight}`);
+    if (!byLabel.has(key)) {
+      byLabel.set(key, { label: label || 'Evaluación', weight: weight || 'N/A' });
+    }
+  }
+  return Array.from(byLabel.values());
+}
+
+function extractIsoDateFromText(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const match = raw.match(/\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/);
+  return match ? match[0] : null;
+}
+
+function mapMoodleStatusToSeverity(ev: MoodleUpcomingEvent): DeadlineSeverity {
+  if (ev.status === 'overdue' || ev.status === 'due_soon') return 'critical';
+  if (ev.status === 'this_week' || ev.status === 'upcoming') return 'upcoming';
+  if (ev.status === 'submitted') return 'ongoing';
+  return 'unconfirmed';
+}
+
+function mapTextStatusToSeverity(status: string | undefined, dueDate: string): DeadlineSeverity {
+  const text = normalizeTextKey(`${status || ''} ${dueDate || ''}`);
+  if (/pospuest|postpon|reprogram|prorrog/.test(text)) return 'postponed';
+  if (/vencid|atrasad|critic|urgente|inmediat|overdue|due soon|hoy/.test(text)) return 'critical';
+  if (/sin confirmar|por definir|por confirmar|sin fecha|tbd|unconfirmed|pendiente de fecha/.test(text)) {
+    return 'unconfirmed';
+  }
+  if (/en curso|continu|ongoing|entregad|submitted/.test(text)) return 'ongoing';
+  if (extractIsoDateFromText(dueDate)) return 'upcoming';
+  return 'unconfirmed';
+}
+
+function normalizeDeadlineSeverity(
+  raw: string | undefined,
+  fallback: DeadlineSeverity
+): DeadlineSeverity {
+  const cleaned = (raw || '').trim().toLowerCase();
+  if (
+    cleaned === 'critical' ||
+    cleaned === 'upcoming' ||
+    cleaned === 'postponed' ||
+    cleaned === 'ongoing' ||
+    cleaned === 'unconfirmed'
+  ) {
+    return cleaned;
+  }
+  return fallback;
+}
+
+function formatMoodleDueDate(dueAt: number | null): {
+  isoDate: string | null;
+  displayDate: string;
+} {
+  if (!dueAt || !Number.isFinite(dueAt)) {
+    return { isoDate: null, displayDate: 'Sin fecha en Moodle' };
+  }
+  const dateObj = new Date(dueAt * 1000);
+  if (Number.isNaN(dateObj.getTime())) {
+    return { isoDate: null, displayDate: 'Sin fecha en Moodle' };
+  }
+  const iso = dateObj.toISOString();
+  return {
+    isoDate: iso.slice(0, 10),
+    displayDate: `${iso.slice(0, 16).replace('T', ' ')} UTC`,
+  };
+}
+
+function findMatchingCourseId(
+  map: Map<string, CourseDetail>,
+  candidate: { courseId?: string; courseCode?: string; courseName?: string }
+): string | null {
+  const id = (candidate.courseId || '').trim();
+  if (id && id !== 'general' && map.has(id)) return id;
+
+  const targetCode = normalizeTextKey(candidate.courseCode || '');
+  const targetName = normalizeTextKey(candidate.courseName || '');
+
+  for (const [key, course] of map.entries()) {
+    const cCode = normalizeTextKey(course.code || '');
+    const cName = normalizeTextKey(course.name || '');
+    const cTg = normalizeTextKey(course.telegramTitle || '');
+    if (targetCode && targetCode.length >= 2 && cCode && cCode === targetCode) return key;
+    if (targetName && (cName === targetName || cTg === targetName)) return key;
+  }
+
+  if (targetName && targetName.length >= 4) {
+    for (const [key, course] of map.entries()) {
+      const cName = normalizeTextKey(course.name || '');
+      if (cName && cName.length >= 4 && (cName.includes(targetName) || targetName.includes(cName))) {
+        return key;
+      }
+    }
+  }
+
+  return null;
+}
+
+function createBaselineCourse(seed: {
+  id: string;
+  code?: string;
+  name: string;
+  telegramTitle?: string;
+  exportFile?: string;
+  messageCount?: number;
+  dateRange?: string;
+}): CourseDetail {
+  return {
+    id: seed.id,
+    code: seed.code || seed.id.toUpperCase(),
+    name: seed.name,
+    telegramTitle: seed.telegramTitle || seed.name,
+    exportFile: seed.exportFile || '',
+    messageCount: seed.messageCount || 0,
+    dateRange: seed.dateRange || '',
+    professor: 'No especificado',
+    schedule: 'No especificado',
+    modality: 'No especificado',
+    gradingWeights: [],
+    teamPolicy: 'No especificado',
+    submissionChannels: [],
+    aiPolicy: 'No especificado',
+    projectRequirements: [],
+    technicalDeliverables: [],
+    openQuestionsAndRisks: [],
+    unexportedReferences: [],
+  };
+}
 
 async function persistJobState(
   uid: string,
@@ -258,133 +435,533 @@ async function resolveCorpusAndGenerate(params: {
 
   const referenceDate = body.referenceDate || new Date().toISOString().slice(0, 10);
 
-  // Bound total prompt budget to prevent 503 timeouts on large multi-chat workspaces
-  const perChatRawLimit = Math.max(7000, Math.min(20000, Math.floor(72000 / Math.max(1, chats.length))));
-  const chatDigest = chats
-    .map((c) => {
-      const analysisBlock = c.analysis
-        ? [
-            `Resumen previo: ${c.analysis.summary || 'N/A'}`,
-            c.analysis.professor ? `Docente: ${c.analysis.professor}` : '',
-            c.analysis.schedule ? `Horario: ${c.analysis.schedule}` : '',
-            c.analysis.deadlines?.length
-              ? `Entregas detectadas: ${c.analysis.deadlines
-                  .map((d) => `${d.title} (${d.dueDate} · ${d.status} · ${d.submissionChannel})`)
-                  .join('; ')}`
-              : '',
-            c.analysis.projectRequirements?.length
-              ? `Requisitos: ${c.analysis.projectRequirements.slice(0, 8).join('; ')}`
-              : '',
-          ]
-            .filter(Boolean)
-            .join('\n')
-        : '';
-
-      const tail = (c.formattedCorpus || '').slice(-perChatRawLimit);
-      return [
-        `=== CHAT: ${c.courseName} (id=${c.courseId}, code=${c.courseCode}, archivo=${c.filename}, msgs=${c.messageCount}, rango=${c.dateRange}) ===`,
-        analysisBlock,
-        tail,
-      ]
-        .filter(Boolean)
-        .join('\n');
-    })
-    .join('\n\n');
-
-  const perAudioLimit = Math.max(1500, Math.min(4000, Math.floor(20000 / Math.max(1, audios.length))));
-  const audioDigest = audios
-    .map(
-      (a) =>
-        `- [${a.courseName} | ${a.speaker} | ${a.recordedAt} | ${a.filename}]: Resumen: ${a.verifiedSummary}. Puntos: ${(a.extractedPoints || []).join('; ')}.${a.transcript ? ` Transcripción: ${a.transcript.slice(0, perAudioLimit)}` : ''}`
-    )
-    .join('\n');
-
-  const perPdfLimit = Math.max(2000, Math.min(5500, Math.floor(28000 / Math.max(1, pdfs.length))));
-  const pdfDigest = pdfs
-    .map(
-      (p) =>
-        `=== DOCUMENTO/IMAGEN: ${p.title} (${p.filename}, materia=${p.courseName}, courseId=${p.courseId}) ===\nResumen: ${p.summary}\nFechas clave: ${(p.keyDeadlines || []).join(' | ')}\nRequisitos: ${(p.keyRequirements || []).join(' | ')}\nDiscrepancias: ${(p.discrepancies || []).join(' | ')}\nContenido: ${(p.extractedText || '').slice(0, perPdfLimit)}`
-    )
-    .join('\n\n');
-
-  const moodleDigest = hasMoodle
-    ? [
-        '=== DATOS OFICIALES DE UNETI MOODLE ===',
-        `Cursos inscritos (${moodle!.courses.length}): ${moodle!.courses
-          .map(
-            (c) =>
-              `${c.fullname} [${c.shortname}]${c.channelUrl ? ` (Canal ${c.channelPlatform}: ${c.channelUrl})` : ''}`
-          )
-          .join(' | ')}`,
-        `Eventos y tareas (${moodle!.events.length}):\n${moodle!.events
-          .map(
-            (ev) =>
-              `- [${ev.courseName}] ${ev.title} | Tipo=${ev.eventType} | Estado=${ev.status}/${ev.submissionStatus} | Fecha=${ev.dueAt ? new Date(ev.dueAt * 1000).toISOString().slice(0, 16) : 'Sin fecha'}`
-          )
-          .join('\n')}`,
-        `Calificaciones (${moodle!.grades.length}):\n${moodle!.grades
-          .map(
-            (g) =>
-              `- [${g.courseName}] ${g.assignmentName}: ${g.grade !== null ? `${g.grade}/${g.maxGrade ?? 20}` : 'Sin calificar'}`
-          )
-          .join('\n')}`,
-      ].join('\n\n')
-    : '';
-
   const currentCourses =
     dbData && dbData.reportState.courses.length > 0
       ? dbData.reportState.courses
       : (body.currentCourses as unknown as CourseDetail[] | undefined) || [];
+  const previousCourseById = new Map<string, CourseDetail>();
+  for (const prev of currentCourses) {
+    if (prev?.id) previousCourseById.set(prev.id, prev);
+  }
 
-  const courseSkeleton = JSON.stringify(
-    currentCourses.map((c) => ({
-      id: c.id,
-      code: c.code,
-      name: c.name,
-      telegramTitle: c.telegramTitle,
-      exportFile: c.exportFile,
-      messageCount: c.messageCount,
-      dateRange: c.dateRange,
-    }))
-  );
+  // 1. Deterministic baseline assembly across ALL active sources (no silent truncation)
+  const courseMap = new Map<string, CourseDetail>();
 
-  const prompt = `Eres un auditor académico de precisión para UNETI. Fecha de corte actual: ${referenceDate}.
-Debes REGENERAR por completo el modelo consolidado del dashboard y el informe ejecutivo sintetizando TODAS las fuentes vigentes entregadas abajo:
-1. Chats de Telegram almacenados.
-2. Notas de voz y sus transcripciones.
-3. Documentos PDF e imágenes cargadas.
-4. Datos oficiales sincronizados desde UNETI Moodle (cursos, calificaciones y entregas).
+  const ensureCourse = (seed: {
+    courseId?: string;
+    courseCode?: string;
+    courseName: string;
+    telegramTitle?: string;
+    exportFile?: string;
+    messageCount?: number;
+    dateRange?: string;
+  }): CourseDetail => {
+    const matchedId = findMatchingCourseId(courseMap, seed);
+    if (matchedId) return courseMap.get(matchedId)!;
 
-Reglas críticas:
-- Usa los courseId exactos existentes cuando aplique (${courseSkeleton}) o crea ids consistentes tipo slug para nuevas materias detectadas.
-- Detecta explícitamente conflictos entre plataformas (Moodle vs Telegram vs PDFs/imágenes).
-- Mantén "severity" de deadlines estrictamente en uno de: "critical", "upcoming", "postponed", "ongoing", "unconfirmed".
-- Mantén "severity" de discrepancies estrictamente en uno de: "high", "medium", "low".
-- Responde íntegramente en español claro y profesional.
+    const cleanId =
+      seed.courseId && seed.courseId !== 'general'
+        ? seed.courseId
+        : slugifyCourseId(seed.courseName || seed.courseCode || 'materia');
+    const prev = previousCourseById.get(cleanId);
+    const created = createBaselineCourse({
+      id: cleanId,
+      code: seed.courseCode || prev?.code || cleanId.toUpperCase(),
+      name: seed.courseName || prev?.name || cleanId,
+      telegramTitle: seed.telegramTitle || prev?.telegramTitle || seed.courseName,
+      exportFile: seed.exportFile || prev?.exportFile || '',
+      messageCount: seed.messageCount || prev?.messageCount || 0,
+      dateRange: seed.dateRange || prev?.dateRange || '',
+    });
+    if (prev) {
+      created.professor = prev.professor || created.professor;
+      created.schedule = prev.schedule || created.schedule;
+      created.scheduleChangeNote = prev.scheduleChangeNote;
+      created.modality = prev.modality || created.modality;
+      created.teamPolicy = prev.teamPolicy || created.teamPolicy;
+      created.aiPolicy = prev.aiPolicy || created.aiPolicy;
+      created.submissionChannels = [...(prev.submissionChannels || [])];
+    }
+    courseMap.set(cleanId, created);
+    return created;
+  };
 
-FUENTES DE CHATS:
-${chatDigest || '(Sin chats)'}
+  for (const chat of chats) {
+    const target = ensureCourse({
+      courseId: chat.courseId,
+      courseCode: chat.courseCode,
+      courseName: chat.courseName,
+      telegramTitle: chat.telegramTitle,
+      exportFile: chat.filename,
+      messageCount: chat.messageCount,
+      dateRange: chat.dateRange,
+    });
+    target.name = pickRicherText(target.name, chat.courseName) || target.name;
+    target.code = chat.courseCode || target.code;
+    target.telegramTitle = chat.telegramTitle || target.telegramTitle;
+    target.exportFile = chat.filename || target.exportFile;
+    target.messageCount = chat.messageCount || target.messageCount;
+    target.dateRange = chat.dateRange || target.dateRange;
 
-NOTAS DE VOZ Y TRANSCRIPCIONES (${audios.length} totales):
-${audioDigest || '(Sin audios)'}
+    if (chat.analysis) {
+      target.professor = pickRicherText(target.professor, chat.analysis.professor) || 'No especificado';
+      target.schedule = pickRicherText(target.schedule, chat.analysis.schedule) || 'No especificado';
+      target.modality = pickRicherText(target.modality, chat.analysis.modality) || 'No especificado';
+      target.teamPolicy = pickRicherText(target.teamPolicy, chat.analysis.teamPolicy) || 'No especificado';
+      target.aiPolicy = pickRicherText(target.aiPolicy, chat.analysis.aiPolicy) || 'No especificado';
 
-DOCUMENTOS PDF E IMÁGENES ANALIZADAS (${pdfs.length} totales):
-${pdfDigest || '(Sin documentos)'}
+      target.gradingWeights = dedupeGradingWeights([
+        ...target.gradingWeights,
+        ...(chat.analysis.gradingWeights || []),
+      ]);
+      target.submissionChannels = dedupeStrings([
+        ...target.submissionChannels,
+        ...(chat.analysis.deadlines || []).map((d) => d.submissionChannel),
+      ]);
+      target.projectRequirements = dedupeStrings([
+        ...target.projectRequirements,
+        ...(chat.analysis.projectRequirements || []),
+      ]);
+      target.technicalDeliverables = dedupeStrings([
+        ...target.technicalDeliverables,
+        ...(chat.analysis.technicalDeliverables || []),
+      ]);
+      target.openQuestionsAndRisks = dedupeStrings([
+        ...target.openQuestionsAndRisks,
+        ...(chat.analysis.conflictsOrOpenQuestions || []),
+      ]);
+      target.unexportedReferences = dedupeStrings([
+        ...target.unexportedReferences,
+        ...(chat.analysis.unexportedReferences || []),
+      ]);
+    }
+  }
 
-${moodleDigest}`;
+  for (const pdf of pdfs) {
+    if (pdf.courseId === 'general' && !findMatchingCourseId(courseMap, pdf)) {
+      continue;
+    }
+    const target = ensureCourse({
+      courseId: pdf.courseId,
+      courseName: pdf.courseName || pdf.courseId,
+    });
+    target.projectRequirements = dedupeStrings([
+      ...target.projectRequirements,
+      ...(pdf.keyRequirements || []),
+    ]);
+    target.openQuestionsAndRisks = dedupeStrings([
+      ...target.openQuestionsAndRisks,
+      ...(pdf.discrepancies || []).map((d) => `[${pdf.filename}] ${d}`),
+    ]);
+  }
 
-  const aiResponse = await generateStructuredJson<RegeneratedPayload>({
-    uid,
-    prompt,
-    geminiSchema: REPORT_SCHEMA,
-    thinkingDepth: 'medium',
-    attemptTimeoutMs: 85_000,
-    onProgress: params.onProgress,
-    jsonShapeHint:
-      '{"executiveSummary": string, "deadlines": [...], "courses": [...], "discrepancies": [...], "missingArtifacts": [...]}',
+  for (const audio of audios) {
+    const target = ensureCourse({
+      courseId: audio.courseId,
+      courseName: audio.courseName || audio.courseId,
+    });
+    target.projectRequirements = dedupeStrings([
+      ...target.projectRequirements,
+      ...(audio.extractedPoints || []),
+    ]);
+  }
+
+  if (hasMoodle) {
+    for (const mc of moodle!.courses) {
+      const target = ensureCourse({
+        courseCode: mc.shortname,
+        courseName: mc.fullname,
+      });
+      target.submissionChannels = dedupeStrings([
+        ...target.submissionChannels,
+        'UNETI Moodle',
+        mc.channelUrl ? `${mc.channelPlatform || 'Canal'}: ${mc.channelUrl}` : undefined,
+      ]);
+    }
+  }
+
+  // 2. Collect ALL deadline candidates with unique candidateIds (zero truncation)
+  const candidates: DeadlineCandidate[] = [];
+
+  chats.forEach((chat, cIdx) => {
+    const matchedCourse = courseMap.get(
+      findMatchingCourseId(courseMap, chat) || chat.courseId
+    );
+    const courseId = matchedCourse?.id || chat.courseId;
+    const courseCode = matchedCourse?.code || chat.courseCode || courseId.toUpperCase();
+    const courseName = matchedCourse?.name || chat.courseName;
+    const fallbackModality =
+      chat.analysis?.modality || matchedCourse?.modality || 'No especificado';
+
+    (chat.analysis?.deadlines || []).forEach((d, dIdx) => {
+      const isoDate = extractIsoDateFromText(d.dueDate);
+      const reqText = (d.requirements || '').trim();
+      candidates.push({
+        candidateId: `dl_chat_${cIdx}_${dIdx}`,
+        sourceType: 'chat',
+        courseId,
+        courseCode,
+        courseName,
+        title: (d.title || 'Entrega sin título').trim(),
+        rawDate: (d.dueDate || 'Sin fecha').trim(),
+        isoDate,
+        displayDate: (d.dueDate || 'Sin fecha').trim(),
+        severity: mapTextStatusToSeverity(d.status, d.dueDate),
+        submissionChannel: (d.submissionChannel || 'Telegram / Por confirmar').trim(),
+        modality: fallbackModality,
+        requirements: reqText ? [reqText] : [],
+        sourceRef: `[chat:${chat.filename}] ${d.sourceMessageIds || 'sin ID'}`,
+      });
+    });
   });
 
-  const regenerated = aiResponse.data;
+  pdfs.forEach((pdf, pIdx) => {
+    const matchedId = findMatchingCourseId(courseMap, pdf);
+    const matchedCourse = matchedId ? courseMap.get(matchedId) : undefined;
+    const courseId = matchedCourse?.id || pdf.courseId || 'general';
+    const courseCode = matchedCourse?.code || (courseId === 'general' ? 'GEN' : courseId.toUpperCase());
+    const courseName = matchedCourse?.name || pdf.courseName || 'General';
+    const modality = matchedCourse?.modality || 'No especificado';
+
+    (pdf.keyDeadlines || []).forEach((kd, kdIdx) => {
+      const cleaned = (kd || '').trim();
+      if (!cleaned) return;
+      const isoDate = extractIsoDateFromText(cleaned);
+      candidates.push({
+        candidateId: `dl_pdf_${pIdx}_${kdIdx}`,
+        sourceType: 'pdf',
+        courseId,
+        courseCode,
+        courseName,
+        title: cleaned,
+        rawDate: isoDate || cleaned,
+        isoDate,
+        displayDate: isoDate || cleaned,
+        severity: mapTextStatusToSeverity(cleaned, cleaned),
+        submissionChannel: 'Documento / PDF',
+        modality,
+        requirements: [],
+        sourceRef: `[doc:${pdf.filename}]`,
+      });
+    });
+  });
+
+  if (hasMoodle) {
+    moodle!.events.forEach((ev, mIdx) => {
+      const target = ensureCourse({
+        courseName: ev.courseName,
+      });
+      target.submissionChannels = dedupeStrings([...target.submissionChannels, 'UNETI Moodle']);
+      const { isoDate, displayDate } = formatMoodleDueDate(ev.dueAt);
+      const desc = (ev.description || '').trim();
+
+      candidates.push({
+        candidateId: `dl_moodle_${mIdx}`,
+        sourceType: 'moodle',
+        courseId: target.id,
+        courseCode: target.code,
+        courseName: target.name,
+        title: ev.title,
+        rawDate: isoDate || 'Sin fecha',
+        isoDate,
+        moodleIsoDate: isoDate,
+        displayDate,
+        severity: mapMoodleStatusToSeverity(ev),
+        submissionChannel: 'UNETI Moodle',
+        modality: target.modality || 'Online (Moodle)',
+        requirements: desc ? [desc] : [],
+        sourceRef: `[moodle:${ev.eventUid}] (${ev.eventType} · ${ev.status}/${ev.submissionStatus})`,
+        moodleStatus: ev.status,
+        moodleSubmissionStatus: ev.submissionStatus,
+      });
+    });
+  }
+
+  const candidateById = new Map<string, DeadlineCandidate>();
+  for (const cand of candidates) {
+    candidateById.set(cand.candidateId, cand);
+  }
+
+  const baselineCourses = Array.from(courseMap.values());
+
+  // Only include bounded raw excerpts for chats that have NO analysis at all
+  const unanalyzedChats = chats.filter(
+    (c) =>
+      !c.analysis ||
+      (!(c.analysis.summary || '').trim() &&
+        (!c.analysis.deadlines || c.analysis.deadlines.length === 0) &&
+        (!c.analysis.projectRequirements || c.analysis.projectRequirements.length === 0))
+  );
+  const perUnanalyzedChatLimit = Math.max(
+    2500,
+    Math.min(7000, Math.floor(18000 / Math.max(1, unanalyzedChats.length)))
+  );
+  const unanalyzedDigest = unanalyzedChats
+    .map(
+      (c) =>
+        `=== CHAT SIN ANÁLISIS PREVIO: ${c.courseName} (id=${c.courseId}, archivo=${c.filename}) ===\n${(c.formattedCorpus || '').slice(-perUnanalyzedChatLimit)}`
+    )
+    .join('\n\n');
+
+  const compactCourseOverview = baselineCourses.map((c) => ({
+    id: c.id,
+    code: c.code,
+    name: c.name,
+    professor: c.professor,
+    schedule: c.schedule,
+    modality: c.modality,
+    unexportedReferencesCount: c.unexportedReferences.length,
+    openRisksCount: c.openQuestionsAndRisks.length,
+  }));
+
+  const audioDigest = audios
+    .map((a) => {
+      const hasSummary = Boolean(
+        (a.verifiedSummary && a.verifiedSummary.trim()) ||
+          (a.extractedPoints && a.extractedPoints.length > 0)
+      );
+      const fallbackTranscript =
+        !hasSummary && a.transcript ? ` Transcripción: ${a.transcript.slice(0, 1200)}` : '';
+      return `- [${a.courseName} | ${a.speaker} | ${a.recordedAt} | ${a.filename}]: Resumen: ${a.verifiedSummary || 'Sin resumen'}. Puntos: ${(a.extractedPoints || []).join('; ') || 'Ninguno'}.${fallbackTranscript}`;
+    })
+    .join('\n');
+
+  const pdfDiscrepancyDigest = pdfs
+    .filter((p) => (p.discrepancies || []).length > 0)
+    .map((p) => `- ${p.courseName} (${p.filename}): ${p.discrepancies.join(' | ')}`)
+    .join('\n');
+
+  const unanalyzedPdfDigest = pdfs
+    .filter(
+      (p) =>
+        !(p.summary || '').trim() &&
+        (!p.keyDeadlines || p.keyDeadlines.length === 0) &&
+        Boolean((p.extractedText || '').trim())
+    )
+    .map((p) => `- ${p.courseName} (${p.filename}): ${p.extractedText.slice(0, 1500)}`)
+    .join('\n');
+
+  const totalVoiceRefs = chats.reduce((acc, c) => acc + (c.voiceRefsCount || 0), 0);
+  const seededAudioCount = audios.filter((a) => !a.isCustom).length;
+
+  const moodleCoursesLine = hasMoodle
+    ? `Cursos en Moodle (${moodle!.courses.length}): ${moodle!.courses
+        .map(
+          (c) =>
+            `${c.fullname} [${c.shortname}]${c.channelUrl ? ` (${c.channelPlatform}: ${c.channelUrl})` : ''}`
+        )
+        .join(' | ')} · Eventos ya incluidos como candidatos: ${moodle!.events.length} · Calificaciones registradas: ${moodle!.grades.length}`
+    : '(Moodle no sincronizado)';
+
+  // 3. Single compact AI reconciliation call (low thinking depth)
+  const reconciliationPrompt = `Eres un auditor académico de precisión para UNETI. Fecha de corte actual: ${referenceDate}.
+Tu tarea es RECONCILIAR en una sola llamada todos los candidatos de fechas de entrega y detectar conflictos y artefactos faltantes.
+
+Reglas estrictas (CERO PÉRDIDA DE INFORMACIÓN):
+1. Cada objeto de "CANDIDATOS DE FECHA" tiene un "candidateId" único (dl_chat_*, dl_pdf_*, dl_moodle_*).
+2. Agrupa en "mergedDeadlineGroups" los candidatos que se refieran a la MISMA entrega (deduplicando entre Telegram, PDFs y Moodle), listando TODOS sus IDs en "candidateIds".
+3. NO omitas ni descartes ningún candidateId. Si una entrega no coincide con ninguna otra, créale su propio grupo con ese único candidateId.
+4. Si un candidato de Moodle tiene una fecha distinta a un candidato de Telegram/PDF en el mismo grupo, CONSERVA el conflicto explícito dentro de "discrepancyNote" mencionando AMBAS fechas y fuentes (nunca escondas la diferencia).
+5. Mantén "severity" estrictamente en: "critical", "upcoming", "postponed", "ongoing", "unconfirmed".
+6. Conserva todos los requisitos relevantes (sin truncar) dentro de "requirements" y las referencias dentro de "sourceMessages".
+7. Genera:
+   - "executiveSummary": resumen ejecutivo claro (3-5 oraciones en español) sobre prioridades inmediatas, carga académica y riesgos.
+   - "discrepancies": conflictos entre Telegram vs Moodle vs PDFs/imágenes/audios ("severity": "high" | "medium" | "low").
+   - "missingArtifacts": PDFs, notas de voz (.ogg) o enlaces mencionados y aún no exportados ("artifactType": "PDF" | "Voice (.ogg)" | "External Link"). Nota: se detectaron ${Math.max(0, totalVoiceRefs - seededAudioCount)} referencias a notas de voz potencialmente sin exportar.
+   - "courseNotes" (opcional): solo si detectas cambios de horario, canales o riesgos adicionales en chats sin análisis previo o cruces de fuentes.
+8. Responde íntegramente en español claro y conciso.
+
+MATERIAS BASE (${baselineCourses.length}):
+${JSON.stringify(compactCourseOverview)}
+
+CANDIDATOS DE FECHA (${candidates.length} — incluir TODOS en mergedDeadlineGroups):
+${JSON.stringify(candidates)}
+
+NOTAS DE VOZ (${audios.length}):
+${audioDigest || '(Sin audios)'}
+
+DISCREPANCIAS EN PDFS/IMÁGENES:
+${pdfDiscrepancyDigest || '(Sin discrepancias adicionales en PDFs)'}
+
+${unanalyzedPdfDigest ? `PDFS SIN RESUMEN PREVIO:\n${unanalyzedPdfDigest}\n` : ''}
+${moodleCoursesLine}
+
+${unanalyzedDigest ? `CHATS SIN ANÁLISIS PREVIO:\n${unanalyzedDigest}` : ''}`;
+
+  const reconciliationResponse = await generateStructuredJson<{
+    executiveSummary?: string;
+    mergedDeadlineGroups?: MergedDeadlineGroup[];
+    discrepancies?: AcademicReportState['discrepancies'];
+    missingArtifacts?: AcademicReportState['missingArtifacts'];
+    courseNotes?: ReconciliationCourseNote[];
+  }>({
+    uid,
+    prompt: reconciliationPrompt,
+    geminiSchema: REPORT_RECONCILIATION_SCHEMA,
+    thinkingDepth: 'low',
+    attemptTimeoutMs: 75_000,
+    rateLimitCooldownMode: 'background',
+    onProgress: (ev) =>
+      params.onProgress?.({
+        ...ev,
+        stage: `Reconciliando fuentes y fechas · ${ev.stage}`,
+      }),
+    jsonShapeHint:
+      '{"executiveSummary": string, "mergedDeadlineGroups": [...], "discrepancies": [...], "missingArtifacts": [...], "courseNotes": [...]}',
+  });
+
+  // Merge optional sparse courseNotes into deterministic course baselines
+  if (Array.isArray(reconciliationResponse.data.courseNotes)) {
+    for (const note of reconciliationResponse.data.courseNotes) {
+      const target = note?.courseId ? courseMap.get(note.courseId) : undefined;
+      if (!target) continue;
+      if (note.scheduleChangeNote?.trim()) {
+        target.scheduleChangeNote = pickRicherText(
+          target.scheduleChangeNote,
+          note.scheduleChangeNote
+        );
+      }
+      if (Array.isArray(note.extraSubmissionChannels)) {
+        target.submissionChannels = dedupeStrings([
+          ...target.submissionChannels,
+          ...note.extraSubmissionChannels,
+        ]);
+      }
+      if (Array.isArray(note.extraOpenRisks)) {
+        target.openQuestionsAndRisks = dedupeStrings([
+          ...target.openQuestionsAndRisks,
+          ...note.extraOpenRisks,
+        ]);
+      }
+      if (Array.isArray(note.extraUnexportedReferences)) {
+        target.unexportedReferences = dedupeStrings([
+          ...target.unexportedReferences,
+          ...note.extraUnexportedReferences,
+        ]);
+      }
+    }
+  }
+
+  // 4. Zero-Drop Audit & Moodle vs Chat/PDF Date Conflict Guard (server-side)
+  const seenCandidateIds = new Set<string>();
+  const finalDeadlines: DeadlineItem[] = [];
+  const rawGroups = Array.isArray(reconciliationResponse.data.mergedDeadlineGroups)
+    ? reconciliationResponse.data.mergedDeadlineGroups
+    : [];
+
+  rawGroups.forEach((group, gIdx) => {
+    const validIds = Array.isArray(group.candidateIds)
+      ? group.candidateIds.filter((id) => candidateById.has(id))
+      : [];
+    const referencedCandidates = validIds.map((id) => candidateById.get(id)!);
+    for (const id of validIds) seenCandidateIds.add(id);
+
+    const primaryCand = referencedCandidates[0];
+    const resolvedCourseId =
+      findMatchingCourseId(courseMap, group) ||
+      primaryCand?.courseId ||
+      group.courseId ||
+      'general';
+    const matchedCourse = courseMap.get(resolvedCourseId);
+
+    const moodleDates = dedupeStrings(
+      referencedCandidates
+        .filter((c) => c.sourceType === 'moodle' && c.moodleIsoDate)
+        .map((c) => c.moodleIsoDate!)
+    );
+    const otherDates = dedupeStrings(
+      referencedCandidates
+        .filter((c) => c.sourceType !== 'moodle' && c.isoDate)
+        .map((c) => c.isoDate!)
+    );
+    const winnerIso = extractIsoDateFromText(group.dueDate);
+
+    let discrepancyNote = (group.discrepancyNote || '').trim();
+    const conflictMessages: string[] = [];
+
+    for (const mIso of moodleDates) {
+      const differingOther = otherDates.filter((oIso) => oIso !== mIso);
+      if (differingOther.length > 0) {
+        const msg = `Conflicto de fecha: Moodle indica ${mIso}, mientras Telegram/PDF indica ${differingOther.join(', ')}.`;
+        if (!discrepancyNote.includes(mIso) || differingOther.some((d) => !discrepancyNote.includes(d))) {
+          conflictMessages.push(msg);
+        }
+      } else if (winnerIso && winnerIso !== mIso) {
+        const msg = `Conflicto de fecha: Moodle indica ${mIso}, mientras la fecha consolidada quedó en ${winnerIso}.`;
+        if (!discrepancyNote.includes(mIso) || !discrepancyNote.includes(winnerIso)) {
+          conflictMessages.push(msg);
+        }
+      }
+    }
+
+    if (conflictMessages.length > 0) {
+      discrepancyNote = [discrepancyNote, ...conflictMessages].filter(Boolean).join(' ');
+    }
+
+    const mergedReqs = dedupeStrings(
+      Array.isArray(group.requirements) && group.requirements.length > 0
+        ? group.requirements
+        : referencedCandidates.flatMap((c) => c.requirements)
+    );
+    const sourceRefs = (group.sourceMessages || '').trim()
+      ? group.sourceMessages.trim()
+      : dedupeStrings(referencedCandidates.map((c) => c.sourceRef)).join(' | ');
+
+    finalDeadlines.push({
+      id:
+        validIds.length > 0
+          ? `dl_${validIds[0]}_${gIdx}`
+          : `dl_group_${gIdx}`,
+      courseId: matchedCourse?.id || resolvedCourseId,
+      courseCode: group.courseCode || matchedCourse?.code || primaryCand?.courseCode || 'GEN',
+      courseName: group.courseName || matchedCourse?.name || primaryCand?.courseName || 'General',
+      title: (group.title || primaryCand?.title || 'Entrega académica').trim(),
+      dueDate: (group.dueDate || primaryCand?.isoDate || primaryCand?.rawDate || 'Sin fecha').trim(),
+      displayDate: (group.displayDate || primaryCand?.displayDate || group.dueDate || 'Sin fecha').trim(),
+      severity: normalizeDeadlineSeverity(
+        group.severity,
+        primaryCand?.severity || mapTextStatusToSeverity(undefined, group.dueDate || '')
+      ),
+      submissionChannel:
+        (group.submissionChannel || primaryCand?.submissionChannel || 'Por confirmar').trim(),
+      modality:
+        (group.modality || matchedCourse?.modality || primaryCand?.modality || 'No especificado').trim(),
+      weight: group.weight?.trim() || undefined,
+      requirements: mergedReqs,
+      discrepancyNote: discrepancyNote || undefined,
+      sourceMessages: sourceRefs || 'Sin referencia',
+    });
+  });
+
+  // Automatically restore any candidate dropped by the AI (Zero-Drop Guarantee)
+  for (const cand of candidates) {
+    if (seenCandidateIds.has(cand.candidateId)) continue;
+    finalDeadlines.push({
+      id: cand.candidateId,
+      courseId: cand.courseId,
+      courseCode: cand.courseCode,
+      courseName: cand.courseName,
+      title: cand.title,
+      dueDate: cand.isoDate || cand.rawDate,
+      displayDate: cand.displayDate,
+      severity: cand.severity,
+      submissionChannel: cand.submissionChannel,
+      modality: cand.modality,
+      requirements: cand.requirements,
+      sourceMessages: cand.sourceRef,
+    });
+  }
+
+  const consolidatedCourses = Array.from(courseMap.values());
+  const consolidatedDeadlines = finalDeadlines;
+
+  const regenerated: RegeneratedPayload = {
+    executiveSummary: reconciliationResponse.data.executiveSummary,
+    deadlines: consolidatedDeadlines,
+    courses: consolidatedCourses,
+    discrepancies: reconciliationResponse.data.discrepancies,
+    missingArtifacts: reconciliationResponse.data.missingArtifacts,
+  };
   const generatedAt = new Date().toISOString();
 
   const prevReport = dbData?.reportState || createEmptyReportState();
@@ -392,8 +969,6 @@ ${moodleDigest}`;
     ? regenerated.missingArtifacts
     : prevReport.missingArtifacts;
   const totalMessages = chats.reduce((acc, c) => acc + (c.messageCount || 0), 0);
-  const totalVoiceRefs = chats.reduce((acc, c) => acc + (c.voiceRefsCount || 0), 0);
-  const seededAudioCount = audios.filter((a) => !a.isCustom).length;
 
   const nextReportState: AcademicReportState = {
     version: (prevReport.version || 1) + 1,
@@ -410,13 +985,9 @@ ${moodleDigest}`;
       dateWindow: referenceDate,
     },
     deadlines:
-      Array.isArray(regenerated.deadlines) && regenerated.deadlines.length > 0
-        ? regenerated.deadlines
-        : prevReport.deadlines,
+      consolidatedDeadlines.length > 0 ? consolidatedDeadlines : prevReport.deadlines,
     courses:
-      Array.isArray(regenerated.courses) && regenerated.courses.length > 0
-        ? regenerated.courses
-        : prevReport.courses,
+      consolidatedCourses.length > 0 ? consolidatedCourses : prevReport.courses,
     discrepancies: Array.isArray(regenerated.discrepancies)
       ? regenerated.discrepancies
       : prevReport.discrepancies,
@@ -430,8 +1001,8 @@ ${moodleDigest}`;
   return {
     regenerated,
     nextReportState,
-    model: aiResponse.model,
-    provider: aiResponse.provider,
+    model: reconciliationResponse.model,
+    provider: reconciliationResponse.provider,
     generatedAt,
   };
 }
@@ -490,7 +1061,7 @@ export async function startBackgroundReportJob(params: {
   const job: ReportJobSummary = {
     jobId: `repjob-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     status: 'queued',
-    stage: 'Preparando fuentes en el servidor...',
+    stage: 'Ensamblando fuentes y candidatos en el servidor...',
     attempt: 0,
     maxAttempts: executionPlan.length,
     activeModel: runtime.model,
