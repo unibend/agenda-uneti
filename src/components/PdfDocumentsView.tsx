@@ -39,6 +39,23 @@ interface PdfDocumentsViewProps {
   onRegenerateReport: () => Promise<void>;
 }
 
+interface SkippedTriageItem {
+  id: string;
+  filename: string;
+  mimeType: string;
+  base64Data: string;
+  extractedText?: string;
+  dataUrl: string;
+  fileSizeBytes: number;
+  isImg: boolean;
+  courseId: string;
+  courseHint: string;
+  score?: number;
+  threshold: number;
+  reason: string;
+  retrying?: boolean;
+}
+
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 const FILE_READ_TIMEOUT_MS = 15000;
 const ANALYZE_TIMEOUT_MS = 120000;
@@ -236,6 +253,7 @@ export const PdfDocumentsView: React.FC<PdfDocumentsViewProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [expandedTextIds, setExpandedTextIds] = useState<Record<string, boolean>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [skippedTriageItems, setSkippedTriageItems] = useState<SkippedTriageItem[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
   const dragCounterRef = useRef(0);
@@ -397,6 +415,16 @@ export const PdfDocumentsView: React.FC<PdfDocumentsViewProps> = ({
 
           const rawBody = await res.text();
           let data: {
+            triagedSkipped?: boolean;
+            reason?: string;
+            triageMeta?: {
+              used?: boolean;
+              model?: string;
+              threshold?: number;
+              score?: number;
+              confidence?: number;
+              forced?: boolean;
+            };
             pdfAnalysis?: {
               title?: string;
               courseIdGuess?: string;
@@ -416,6 +444,30 @@ export const PdfDocumentsView: React.FC<PdfDocumentsViewProps> = ({
             if (!res.ok) {
               throw new Error(`El servidor respondió HTTP ${res.status}.`);
             }
+          }
+
+          if (res.ok && data.triagedSkipped) {
+            setSkippedTriageItems((prev) => [
+              {
+                id: recordId,
+                filename: file.name,
+                mimeType,
+                base64Data,
+                extractedText: extractedText || undefined,
+                dataUrl,
+                fileSizeBytes: file.size,
+                isImg,
+                courseId: courseHint,
+                courseHint: selectedCourseName,
+                score: data.triageMeta?.score,
+                threshold: data.triageMeta?.threshold ?? 0.35,
+                reason:
+                  data.reason ||
+                  'Relevancia académica baja detectada por Decision 2; análisis omitido.',
+              },
+              ...prev,
+            ]);
+            continue;
           }
 
           if (!res.ok || !data.pdfAnalysis) {
@@ -503,6 +555,91 @@ export const PdfDocumentsView: React.FC<PdfDocumentsViewProps> = ({
       uploadAbortRef.current = null;
       setUploading(false);
       setUploadStage('');
+    }
+  };
+
+  const handleForceAnalyzeSkipped = async (item: SkippedTriageItem) => {
+    setErrorMsg('');
+    setNoticeMsg('');
+    setSkippedTriageItems((prev) =>
+      prev.map((s) => (s.id === item.id ? { ...s, retrying: true } : s))
+    );
+    try {
+      const res = await authorizedFetch('/api/analyze-pdf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: item.id,
+          base64Data: item.base64Data,
+          mimeType: item.mimeType,
+          extractedText: item.extractedText,
+          filename: item.filename,
+          courseHint: item.courseHint,
+          courseId: item.courseId,
+          fileSizeBytes: item.fileSizeBytes,
+          saveToDb: dbConnected,
+          forceAnalyze: true,
+        }),
+      });
+      const data = (await res.json()) as {
+        pdfAnalysis?: {
+          title?: string;
+          courseIdGuess?: string;
+          courseName?: string;
+          summary?: string;
+          extractedText?: string;
+          keyDeadlines?: string[];
+          keyRequirements?: string[];
+          discrepancies?: string[];
+        };
+        pdfRecord?: StoredPdfRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.pdfAnalysis) {
+        throw new Error(data.error || 'No se pudo forzar el análisis del archivo.');
+      }
+
+      const analysis = data.pdfAnalysis;
+      const newRecord: StoredPdfRecord = data.pdfRecord
+        ? {
+            ...data.pdfRecord,
+            pdfDataUrl: data.pdfRecord.gridFsFileId ? undefined : item.dataUrl,
+          }
+        : {
+            id: item.id,
+            courseId:
+              item.courseId !== 'auto' ? item.courseId : analysis.courseIdGuess || 'general',
+            courseName:
+              item.courseId !== 'auto'
+                ? item.courseHint || 'General'
+                : analysis.courseName || 'General',
+            filename: item.filename,
+            title: analysis.title || item.filename,
+            fileSizeBytes: item.fileSizeBytes,
+            pdfDataUrl: item.dataUrl,
+            uploadedAt: new Date().toISOString(),
+            isSeeded: false,
+            summary:
+              analysis.summary ||
+              (item.isImg ? 'Imagen académica procesada.' : 'Documento PDF procesado.'),
+            extractedText: analysis.extractedText || item.extractedText || '',
+            keyDeadlines: Array.isArray(analysis.keyDeadlines) ? analysis.keyDeadlines : [],
+            keyRequirements: Array.isArray(analysis.keyRequirements)
+              ? analysis.keyRequirements
+              : [],
+            discrepancies: Array.isArray(analysis.discrepancies) ? analysis.discrepancies : [],
+          };
+
+      await onAddPdf(newRecord);
+      setSkippedTriageItems((prev) => prev.filter((s) => s.id !== item.id));
+      setNoticeMsg(`"${item.filename}" analizado y guardado tras anulación manual.`);
+    } catch (err) {
+      setSkippedTriageItems((prev) =>
+        prev.map((s) => (s.id === item.id ? { ...s, retrying: false } : s))
+      );
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Error al forzar el análisis del archivo.'
+      );
     }
   };
 
@@ -683,6 +820,65 @@ export const PdfDocumentsView: React.FC<PdfDocumentsViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Skipped-by-triage files with one-click override */}
+      {skippedTriageItems.length > 0 && (
+        <div className="space-y-2.5 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] p-4 dark:border-[#78350F] dark:bg-[#451A03]/30">
+          <div className="flex items-center gap-2 text-xs font-semibold text-[#92400E] dark:text-[#FDE68A]">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#D97706] dark:text-[#FBBF24]" />
+            <span>
+              {skippedTriageItems.length} archivo(s) omitido(s) por baja relevancia (triaje Decision 2)
+            </span>
+          </div>
+          <div className="space-y-2">
+            {skippedTriageItems.map((item) => (
+              <div
+                key={item.id}
+                className="flex flex-col gap-2.5 rounded-md border border-[#FCD34D]/60 bg-white px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between dark:border-[#78350F] dark:bg-[#111827]"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="truncate font-mono font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                      {item.filename}
+                    </span>
+                    {typeof item.score === 'number' && (
+                      <span className="font-mono text-[11px] text-[#B45309] tabular-nums dark:text-[#FBBF24]">
+                        Relevancia: {Math.round(item.score * 100)}% (umbral{' '}
+                        {Math.round(item.threshold * 100)}%)
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                    {item.reason}
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={Boolean(item.retrying)}
+                    onClick={() => void handleForceAnalyzeSkipped(item)}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+                  >
+                    {item.retrying && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>Analizar de todos modos</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(item.retrying)}
+                    onClick={() =>
+                      setSkippedTriageItems((prev) => prev.filter((s) => s.id !== item.id))
+                    }
+                    className="inline-flex items-center rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#64748B] hover:bg-[#F8FAFC] disabled:opacity-50 dark:border-[#334155] dark:bg-[#1E293B] dark:text-[#94A3B8]"
+                  >
+                    Descartar
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Stored PDF & Image Cards */}
       {pdfs.length === 0 ? (

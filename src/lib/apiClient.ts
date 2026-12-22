@@ -13,6 +13,7 @@ import { getCurrentIdToken } from './firebase';
 
 export type AiProviderKind = 'gemini' | 'openai-compatible';
 export type SttProviderKind = 'gemini' | 'groq' | 'openai-compatible';
+export type DecisionModelId = 'gemini-decision-2' | 'gemini-decision-1' | '';
 export type BackupImportMode = 'replace' | 'merge';
 
 export interface ServerHealthStatus {
@@ -55,6 +56,9 @@ export interface PublicUserConfigSummary {
   aiFallbackEnabled: boolean;
   aiFallbackModel: string;
   aiFallbackRetries: number;
+  decisionEnabled: boolean;
+  decisionModel: DecisionModelId;
+  decisionThreshold: number;
   sttProvider: SttProviderKind;
   sttModel: string;
   hasGeminiKey: boolean;
@@ -101,6 +105,9 @@ export interface UpdateAiSettingsPayload {
   aiFallbackEnabled?: boolean;
   aiFallbackModel?: string;
   aiFallbackRetries?: number;
+  decisionEnabled?: boolean;
+  decisionModel?: DecisionModelId;
+  decisionThreshold?: number;
   sttProvider?: SttProviderKind;
   sttModel?: string;
   geminiApiKey?: string;

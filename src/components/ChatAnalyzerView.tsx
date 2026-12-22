@@ -38,7 +38,11 @@ import {
   computeCourseNameSimilarity,
   inferCourseCodeFromName,
 } from '../lib/courseDisplay';
-import { CustomAnalysisResult, StoredChatRecord } from '../types/academic';
+import {
+  ChatDecisionMeta,
+  CustomAnalysisResult,
+  StoredChatRecord,
+} from '../types/academic';
 
 interface ChatAnalyzerViewProps {
   storedChats: StoredChatRecord[];
@@ -58,6 +62,9 @@ interface ChatSelectionStats {
   selectedMessages: number;
   adminMessagesCount: number;
   dateMessagesCount: number;
+  anchoredMessagesCount?: number;
+  decisionPromotedCount?: number;
+  decisionOmittedCount?: number;
   replyChainAddedCount: number;
   wasTrimmedForBudget: boolean;
 }
@@ -78,6 +85,8 @@ interface BatchQueueItem {
   availableSenders: SenderSummary[];
   manualAdminNames: string[];
   selectionStats?: ChatSelectionStats;
+  decisionScores?: Record<string, number>;
+  decisionMeta?: ChatDecisionMeta;
   status: QueueStatus;
   error?: string;
   analysis?: CustomAnalysisResult;
@@ -280,6 +289,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
             normalizedChatName?: string;
             detectedAdmins?: string[];
             selectionStats?: ChatSelectionStats;
+            decisionScores?: Record<string, number>;
+            decisionMeta?: ChatDecisionMeta;
             error?: string;
           } = {};
           try {
@@ -322,6 +333,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                         ? data.detectedAdmins
                         : q.detectedAdmins,
                     selectionStats: data.selectionStats,
+                    decisionScores: data.decisionScores,
+                    decisionMeta: data.decisionMeta,
                     formattedCorpus: formatCanonicalMessages(q.stagedChat.chat.messages, {
                       manualAdminNames: q.manualAdminNames,
                     }),
@@ -620,6 +633,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
               isReplaced: true,
               detectedAdmins: item.detectedAdmins,
               manualAdminNames: item.manualAdminNames,
+              decisionScores: item.decisionScores,
+              decisionMeta: item.decisionMeta,
               analysis,
             }
           : {
@@ -640,6 +655,8 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
               isReplaced: false,
               detectedAdmins: item.detectedAdmins,
               manualAdminNames: item.manualAdminNames,
+              decisionScores: item.decisionScores,
+              decisionMeta: item.decisionMeta,
               analysis,
             };
 
@@ -1132,6 +1149,30 @@ export const ChatAnalyzerView: React.FC<ChatAnalyzerViewProps> = ({
                                 ? ` (+${item.selectionStats.replyChainAddedCount} respuestas raíz)`
                                 : ''}
                             </span>
+                          </>
+                        )}
+                        {item.decisionMeta && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            {item.decisionMeta.used ? (
+                              <span
+                                className="font-mono text-[11px] text-[#2563EB] tabular-nums dark:text-[#60A5FA]"
+                                title={`Modelo ${item.decisionMeta.model || 'gemini-decision-2'} · Umbral ${item.decisionMeta.threshold.toFixed(2)}`}
+                              >
+                                Decision (≥{item.decisionMeta.threshold.toFixed(2)}): +{item.selectionStats?.decisionPromotedCount ?? item.decisionMeta.promotedCount} promov.
+                                {typeof item.selectionStats?.decisionOmittedCount === 'number' &&
+                                item.selectionStats.decisionOmittedCount > 0
+                                  ? ` · ${item.selectionStats.decisionOmittedCount} omit.`
+                                  : ''}
+                              </span>
+                            ) : (
+                              <span
+                                className="text-[11px] text-[#64748B] dark:text-[#94A3B8]"
+                                title={item.decisionMeta.fallbackReason || 'Filtro clásico aplicado'}
+                              >
+                                Filtro clásico
+                              </span>
+                            )}
                           </>
                         )}
                         <span aria-hidden="true">·</span>

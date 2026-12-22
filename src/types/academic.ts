@@ -118,12 +118,31 @@ export interface CorpusCitation {
   excerpt: string;
 }
 
+export interface ChatDecisionMeta {
+  used: boolean;
+  model?: string;
+  threshold: number;
+  scoredCount: number;
+  promotedCount: number;
+  fallbackReason?: string;
+}
+
+export interface AskDecisionMeta {
+  used: boolean;
+  model?: string;
+  threshold: number;
+  totalSources: number;
+  keptSources: number;
+  fallbackReason?: string;
+}
+
 export interface AskCorpusResponse {
   answer: string;
   groundedStatus: 'grounded' | 'partial' | 'not_found';
   citations: CorpusCitation[];
   model: string;
   searchedCourses: string[];
+  decisionMeta?: AskDecisionMeta;
 }
 
 export interface StoredChatRecord {
@@ -141,6 +160,8 @@ export interface StoredChatRecord {
   isReplaced?: boolean;
   detectedAdmins?: string[];
   manualAdminNames?: string[];
+  decisionScores?: Record<string, number>;
+  decisionMeta?: ChatDecisionMeta;
   analysis?: CustomAnalysisResult;
 }
 
@@ -193,6 +214,7 @@ export interface ChatExchange {
   groundedStatus?: 'grounded' | 'partial' | 'not_found';
   citations?: CorpusCitation[];
   searchedCourses?: string[];
+  decisionMeta?: AskDecisionMeta;
   error?: string;
   createdAt: string;
 }

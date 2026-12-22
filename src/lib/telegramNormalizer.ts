@@ -1050,9 +1050,46 @@ export interface SignalSelectionResult {
   selectedMessages: number;
   adminMessagesCount: number;
   dateMessagesCount: number;
+  anchoredMessagesCount: number;
+  decisionPromotedCount: number;
+  decisionOmittedCount: number;
   replyChainAddedCount: number;
   effectiveAdminNames: string[];
   wasTrimmedForBudget: boolean;
+}
+
+export function getDecisionCandidateIndices(
+  messages: CanonicalTelegramMessage[],
+  manualAdminNames?: string[]
+): number[] {
+  const manualKeys = new Set(
+    (manualAdminNames || [])
+      .map((name) => normalizeMatchKey(cleanInvisible(name)))
+      .filter(Boolean)
+  );
+
+  const candidates: number[] = [];
+  messages.forEach((m, idx) => {
+    const isManual =
+      manualKeys.size > 0 &&
+      (manualKeys.has(normalizeMatchKey(m.from)) ||
+        (m.fromId ? manualKeys.has(normalizeMatchKey(m.fromId)) : false));
+    const isAnchored =
+      Boolean(m.isAdmin) ||
+      isManual ||
+      Boolean(m.isPinned) ||
+      hasDateOrMonthSignal(m.text) ||
+      Boolean(m.file) ||
+      Boolean(m.isVoice) ||
+      Boolean(m.isService) ||
+      m.text.includes('[Encuesta:') ||
+      m.text.includes('[Enlace:');
+
+    if (!isAnchored) {
+      candidates.push(idx);
+    }
+  });
+  return candidates;
 }
 
 export function selectSignalMessagesAndFormat(
@@ -1061,10 +1098,19 @@ export function selectSignalMessagesAndFormat(
     manualAdminNames?: string[];
     maxChars?: number;
     recentTailCount?: number;
+    decisionScores?: Record<string, number>;
+    decisionThreshold?: number;
+    useDecisionUnion?: boolean;
   }
 ): SignalSelectionResult {
   const maxChars = options?.maxChars ?? 65_000;
   const recentTailCount = options?.recentTailCount ?? 120;
+  const decisionScores = options?.decisionScores;
+  const decisionThreshold =
+    typeof options?.decisionThreshold === 'number' ? options.decisionThreshold : 0.35;
+  const useDecisionUnion = Boolean(
+    options?.useDecisionUnion && decisionScores && Object.keys(decisionScores).length > 0
+  );
 
   const manualKeys = new Set(
     (options?.manualAdminNames || [])
@@ -1081,13 +1127,15 @@ export function selectSignalMessagesAndFormat(
 
   // Priority levels (lower number = higher priority when enforcing maxChars):
   // 1 = pinned, admin (auto or manual), or reply ancestor required by a priority-1 message
-  // 2 = messages containing month names / dates / deadline terms (or their ancestors)
-  // 3 = polls, attachments, service events, academic keywords / percentages / URLs (or their ancestors)
-  // 4 = recent tail window verbatim
+  // 2 = explicit dates/months/deadline terms, polls, attachments, voice notes, service events, links
+  // 3 = Decision-promoted messages (>= threshold) OR (fallback) academic keywords / percentages / URLs
+  // 4 = (fallback only) recent tail window verbatim
   const priorityByIdx = new Map<number, number>();
   const manualAdminHit = new Set<number>();
   const adminIndices = new Set<number>();
   const dateIndices = new Set<number>();
+  const anchoredIndices = new Set<number>();
+  const decisionPromotedIndices = new Set<number>();
   const effectiveAdminNames = new Set<string>();
 
   const markPriority = (idx: number, prio: number) => {
@@ -1111,33 +1159,49 @@ export function selectSignalMessagesAndFormat(
     const isAdmin = Boolean(m.isAdmin) || isManual;
     if (isAdmin) {
       adminIndices.add(idx);
+      anchoredIndices.add(idx);
       if (m.from && m.from !== 'Sistema') effectiveAdminNames.add(m.from);
       markPriority(idx, 1);
     }
 
     if (m.isPinned) {
+      anchoredIndices.add(idx);
       markPriority(idx, 1);
     }
 
     const hasDate = hasDateOrMonthSignal(m.text);
     if (hasDate) {
       dateIndices.add(idx);
+      anchoredIndices.add(idx);
       markPriority(idx, 2);
     }
 
-    if (
-      m.file ||
-      m.isVoice ||
-      m.isService ||
+    const isStructuralAnchor =
+      Boolean(m.file) ||
+      Boolean(m.isVoice) ||
+      Boolean(m.isService) ||
       m.text.includes('[Encuesta:') ||
-      m.text.includes('[Enlace:') ||
-      hasAcademicSignal(m.text)
-    ) {
-      markPriority(idx, 3);
+      m.text.includes('[Enlace:');
+
+    if (isStructuralAnchor) {
+      anchoredIndices.add(idx);
+      markPriority(idx, useDecisionUnion ? 2 : 3);
     }
 
-    if (idx >= tailStart) {
-      markPriority(idx, 4);
+    if (useDecisionUnion) {
+      const msgKey = String(m.id ?? idx);
+      const score = decisionScores?.[msgKey];
+      if (!anchoredIndices.has(idx) && typeof score === 'number' && score >= decisionThreshold) {
+        decisionPromotedIndices.add(idx);
+        markPriority(idx, 3);
+      }
+    } else {
+      if (hasAcademicSignal(m.text)) {
+        markPriority(idx, 3);
+      }
+      if (idx >= tailStart) {
+        markPriority(idx, 4);
+      }
     }
   });
 
@@ -1164,7 +1228,7 @@ export function selectSignalMessagesAndFormat(
       if (!priorityByIdx.has(parentIdx)) {
         replyChainAddedCount += 1;
       }
-      // Inherit priority so ancestors of critical/date/admin messages are kept together
+      // Inherit priority so ancestors of critical/date/admin/promoted messages are kept together
       markPriority(parentIdx, seedPrio);
       current = messages[parentIdx];
     }
@@ -1201,12 +1265,19 @@ export function selectSignalMessagesAndFormat(
     selectedEntries = entries.filter((e) => !dropSet.has(e.idx));
   }
 
+  const decisionOmittedCount = useDecisionUnion
+    ? Math.max(0, messages.length - selectedEntries.length)
+    : 0;
+
   return {
     formattedText: selectedEntries.map((e) => e.line).join('\n'),
     totalMessages: messages.length,
     selectedMessages: selectedEntries.length,
     adminMessagesCount: adminIndices.size,
     dateMessagesCount: dateIndices.size,
+    anchoredMessagesCount: anchoredIndices.size,
+    decisionPromotedCount: decisionPromotedIndices.size,
+    decisionOmittedCount,
     replyChainAddedCount,
     effectiveAdminNames: Array.from(effectiveAdminNames),
     wasTrimmedForBudget,

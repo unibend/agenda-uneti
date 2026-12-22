@@ -35,6 +35,7 @@ import {
   syncMoodleNow,
   type AiProviderKind,
   type BulkDeleteScope,
+  type DecisionModelId,
   type PublicUserConfigSummary,
   type ServerHealthStatus,
   type SttProviderKind,
@@ -164,6 +165,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [aiFallbackEnabled, setAiFallbackEnabled] = useState<boolean>(false);
   const [aiFallbackModel, setAiFallbackModel] = useState<string>('gemini-3.5-flash-lite');
   const [aiFallbackRetries, setAiFallbackRetries] = useState<number>(1);
+  const [decisionEnabled, setDecisionEnabled] = useState<boolean>(true);
+  const [decisionModel, setDecisionModel] = useState<DecisionModelId>('gemini-decision-2');
+  const [decisionThreshold, setDecisionThreshold] = useState<number>(0.35);
   const [sttProvider, setSttProvider] = useState<SttProviderKind>('gemini');
   const [sttModel, setSttModel] = useState('');
   const [groqKey, setGroqKey] = useState('');
@@ -246,6 +250,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setAiFallbackRetries(
       typeof config.aiFallbackRetries === 'number' ? config.aiFallbackRetries : 1
     );
+    setDecisionEnabled(config.decisionEnabled !== false);
+    setDecisionModel(
+      config.decisionModel === undefined ? 'gemini-decision-2' : config.decisionModel
+    );
+    setDecisionThreshold(
+      typeof config.decisionThreshold === 'number' ? config.decisionThreshold : 0.35
+    );
     setSttProvider(config.sttProvider || 'gemini');
     setSttModel(
       config.sttModel || (config.sttProvider === 'groq' ? 'whisper-large-v3-turbo' : '')
@@ -293,6 +304,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         aiFallbackEnabled,
         aiFallbackModel: aiFallbackModel.trim(),
         aiFallbackRetries,
+        decisionEnabled,
+        decisionModel,
+        decisionThreshold,
         sttProvider,
         sttModel:
           sttModel.trim() ||
@@ -883,6 +897,80 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     )}
                   </div>
 
+                  {/* Gemini Decision 2 Relevance Pre-Filter */}
+                  <div className="space-y-3 border-t border-[#E2E8F0] pt-3 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
+                        <Sparkles className="h-3.5 w-3.5 text-[#2563EB] dark:text-blue-400" />
+                        <span>Filtro Híbrido de Relevancia (Gemini Decision 2)</span>
+                      </div>
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-[#334155] dark:text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={decisionEnabled}
+                          onChange={(e) => setDecisionEnabled(e.target.checked)}
+                          disabled={!dbConnected || savingAi}
+                          className="h-3.5 w-3.5 rounded border-[#CBD5E1] text-[#2563EB] focus:ring-[#2563EB]"
+                        />
+                        <span>{decisionEnabled ? 'Activado' : 'Desactivado'}</span>
+                      </label>
+                    </div>
+
+                    <p className="text-[11px] leading-relaxed text-[#64748B] dark:text-slate-400">
+                      Evalúa chats, PDFs/imágenes y consultas del corpus con cero tokens de salida antes de llamar al modelo principal. Admins, fechas, fijados y cadenas de respuesta siempre se conservan. Si se desactiva, no hay clave Gemini o ocurre un bloqueo, usa automáticamente el filtro clásico.
+                    </p>
+
+                    {aiProvider !== 'gemini' && (
+                      <div className="rounded-md border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-[11px] text-[#92400E] dark:border-[#78350F] dark:bg-[#451A03]/40 dark:text-[#FDE68A]">
+                        El proveedor activo es OpenAI-compatible; Decision requiere Gemini, por lo que se usará el motor clásico de respaldo.
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="block font-medium text-[#334155] dark:text-slate-300">
+                          Modelo Decision
+                        </label>
+                        <select
+                          value={decisionModel}
+                          onChange={(e) => setDecisionModel(e.target.value as DecisionModelId)}
+                          disabled={!dbConnected || savingAi || !decisionEnabled}
+                          className="mt-1 w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        >
+                          <option value="gemini-decision-2">gemini-decision-2 (Predeterminado)</option>
+                          <option value="gemini-decision-1">gemini-decision-1 (Alternativo)</option>
+                          <option value="">Ninguno (Usar filtro clásico)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="font-medium text-[#334155] dark:text-slate-300">
+                            Umbral de relevancia
+                          </label>
+                          <span className="font-mono text-xs font-semibold text-[#2563EB] tabular-nums dark:text-blue-400">
+                            {decisionThreshold.toFixed(2)}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.1}
+                          max={0.9}
+                          step={0.05}
+                          value={decisionThreshold}
+                          onChange={(e) => setDecisionThreshold(Number(e.target.value))}
+                          disabled={!dbConnected || savingAi || !decisionEnabled || !decisionModel}
+                          className="mt-2.5 w-full accent-[#2563EB] disabled:opacity-50"
+                        />
+                        <div className="mt-1 flex items-center justify-between text-[10px] text-[#64748B] dark:text-slate-400">
+                          <span>0.10 · Máx. cobertura</span>
+                          <span>0.35 · Conservador</span>
+                          <span>0.90 · Muy estricto</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                   {/* STT Section */}
                   <div className="space-y-3 border-t border-[#E2E8F0] pt-3 dark:border-slate-800">
                     <div className="flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
@@ -1139,7 +1227,155 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4 dark:border-slate-800">
+                {/* Granular Bulk Delete Panel */}
+              {onBulkDeleteScope && (
+                <div className="space-y-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-4 dark:border-slate-800 dark:bg-slate-900/60">
+                  <div>
+                    <div className="font-semibold text-[#0F172A] dark:text-slate-100">
+                      Limpieza rápida y borrado masivo
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                      Borra categorías completas de la nube y de tu caché local en un paso. Tu cuenta, claves de IA, apodos y Moodle se conservan.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {(
+                      [
+                        {
+                          scope: 'chats' as BulkDeleteScope,
+                          label: 'Eliminar todos los chats',
+                          desc: `${counts.chats} chats de Telegram cargados`,
+                          disabled: counts.chats === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'pdfs' as BulkDeleteScope,
+                          label: 'Eliminar todos los PDFs',
+                          desc: `${counts.pdfs} documentos e imágenes`,
+                          disabled: counts.pdfs === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'audios' as BulkDeleteScope,
+                          label: 'Eliminar todos los audios',
+                          desc: `${counts.audios} notas de voz y transcripciones`,
+                          disabled: counts.audios === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'threads' as BulkDeleteScope,
+                          label: 'Eliminar hilos de consulta',
+                          desc: `${counts.threads} conversaciones guardadas`,
+                          disabled: counts.threads === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'report' as BulkDeleteScope,
+                          label: 'Reiniciar reporte generado',
+                          desc: `${counts.courses} materias y checklist (conserva fuentes)`,
+                          disabled: counts.courses === 0,
+                          danger: false,
+                        },
+                        {
+                          scope: 'corpus' as BulkDeleteScope,
+                          label: 'Eliminar todo el corpus',
+                          desc: 'Vacía chats, PDFs, audios, hilos y reporte',
+                          disabled:
+                            counts.chats === 0 &&
+                            counts.pdfs === 0 &&
+                            counts.audios === 0 &&
+                            counts.threads === 0 &&
+                            counts.courses === 0,
+                          danger: true,
+                        },
+                      ]
+                    ).map((item) => {
+                      const isConfirming = confirmBulkScope === item.scope;
+                      const isBusy = bulkDeletingScope === item.scope;
+                      return (
+                        <div
+                          key={item.scope}
+                          className={`flex flex-col justify-between gap-2.5 rounded-md border p-3 ${
+                            item.danger
+                              ? 'border-[#FECACA] bg-[#FEF2F2]/60 dark:border-red-500/30 dark:bg-red-950/20'
+                              : 'border-[#E2E8F0] bg-white dark:border-slate-700 dark:bg-slate-950'
+                          }`}
+                        >
+                          <div>
+                            <div
+                              className={`text-xs font-semibold ${
+                                item.danger
+                                  ? 'text-[#B91C1C] dark:text-red-300'
+                                  : 'text-[#0F172A] dark:text-slate-100'
+                              }`}
+                            >
+                              {item.label}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#64748B] tabular-nums dark:text-slate-400">
+                              {item.desc}
+                            </div>
+                          </div>
+
+                          {!isConfirming ? (
+                            <button
+                              type="button"
+                              disabled={item.disabled || bulkDeletingScope !== null}
+                              onClick={() => setConfirmBulkScope(item.scope)}
+                              className={`inline-flex w-fit items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                                item.danger
+                                  ? 'border-[#FCA5A5] bg-white text-[#DC2626] hover:bg-[#FEF2F2] dark:border-red-500/40 dark:bg-slate-950 dark:text-red-400 dark:hover:bg-red-950/40'
+                                  : 'border-[#CBD5E1] bg-white text-[#334155] hover:border-[#FCA5A5] hover:text-[#DC2626] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-red-500/40 dark:hover:text-red-400'
+                              }`}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>Eliminar</span>
+                            </button>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={bulkDeletingScope !== null}
+                                onClick={async () => {
+                                  clearFeedback();
+                                  setBulkDeletingScope(item.scope);
+                                  try {
+                                    await onBulkDeleteScope(item.scope);
+                                    setSuccessMsg(`Limpieza completada: ${item.label.toLowerCase()}.`);
+                                    setConfirmBulkScope(null);
+                                  } catch (err) {
+                                    setErrorMsg(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'No se pudo completar la limpieza.'
+                                    );
+                                  } finally {
+                                    setBulkDeletingScope(null);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#DC2626] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#B91C1C] disabled:opacity-60"
+                              >
+                                {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+                                <span>Confirmar</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setConfirmBulkScope(null)}
+                                className="rounded-md border border-[#CBD5E1] px-2.5 py-1 text-[11px] text-[#475569] dark:border-slate-700 dark:text-slate-300"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4 dark:border-slate-800">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"

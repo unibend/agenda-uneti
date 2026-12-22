@@ -314,6 +314,7 @@ export const AskCorpusView: React.FC<AskCorpusViewProps> = ({
         groundedStatus: data.groundedStatus || 'grounded',
         citations: data.citations || [],
         searchedCourses: data.searchedCourses || [],
+        decisionMeta: data.decisionMeta,
         createdAt: new Date().toISOString(),
       };
 
@@ -635,9 +636,25 @@ export const AskCorpusView: React.FC<AskCorpusViewProps> = ({
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8]">
-                    {msg.role === 'user' ? 'Tu pregunta' : 'Respuesta desde el corpus'}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8]">
+                      {msg.role === 'user' ? 'Tu pregunta' : 'Respuesta desde el corpus'}
+                    </span>
+                    {msg.role === 'assistant' && !msg.error && msg.decisionMeta && (
+                      <span
+                        className="font-mono text-[10px] text-[#64748B] tabular-nums dark:text-[#94A3B8]"
+                        title={
+                          msg.decisionMeta.used
+                            ? `Ranking Decision (${msg.decisionMeta.model || 'gemini-decision-2'}, umbral ${msg.decisionMeta.threshold.toFixed(2)})`
+                            : msg.decisionMeta.fallbackReason || 'Todas las fuentes seleccionadas'
+                        }
+                      >
+                        {msg.decisionMeta.used
+                          ? `· Decision ${msg.decisionMeta.keptSources}/${msg.decisionMeta.totalSources} fuentes`
+                          : '· Sin filtrado previo'}
+                      </span>
+                    )}
+                  </div>
                   {msg.role === 'assistant' && !msg.error && renderStatusLabel(msg.groundedStatus)}
                 </div>
 

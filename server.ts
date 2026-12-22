@@ -17,6 +17,7 @@ import type {
   VoiceNoteItem,
 } from './src/types/academic.ts';
 import {
+  getDecisionCandidateIndices,
   normalizeTelegramExport,
   selectSignalMessagesAndFormat,
 } from './src/lib/telegramNormalizer.ts';
@@ -26,6 +27,12 @@ import {
   generateStructuredJson,
   transcribeAudioWithUserProvider,
 } from './src/server/ai/aiProviderService.ts';
+import {
+  rankCorpusSourcesWithDecision,
+  scoreChatMessagesWithDecision,
+  triageMediaWithDecision,
+  type CorpusSourceCandidate,
+} from './src/server/ai/decisionService.ts';
 import {
   exportBackupZipForUser,
   importBackupForUser,
@@ -915,6 +922,7 @@ async function startServer() {
         id,
         fileSizeBytes,
         saveToDb,
+        forceAnalyze,
       } = req.body as {
         base64Data?: string;
         mimeType?: string;
@@ -925,6 +933,7 @@ async function startServer() {
         id?: string;
         fileSizeBytes?: number;
         saveToDb?: boolean;
+        forceAnalyze?: boolean;
       };
 
       const uid = req.authUser!.uid;
@@ -945,6 +954,38 @@ async function startServer() {
         return res.status(400).json({
           error:
             'El proveedor OpenAI-compatible requiere preparar el texto del PDF en el navegador antes de enviarlo.',
+        });
+      }
+
+      // Low-resolution Decision 2 media triage (skipped if user clicked one-click override)
+      const triageResult = forceAnalyze
+        ? {
+            used: false,
+            threshold: workspaceData?.config.decisionThreshold ?? 0.35,
+            isRelevant: true,
+            fallbackReason: 'Análisis forzado manualmente por el usuario.',
+          }
+        : await triageMediaWithDecision({
+            uid,
+            filename: filename || (isImage ? 'imagen.png' : 'documento.pdf'),
+            mimeType: resolvedMime,
+            base64Data,
+            extractedText: cleanExtracted,
+            courseHint,
+          });
+
+      if (triageResult.used && !triageResult.isRelevant) {
+        return res.json({
+          triagedSkipped: true,
+          triageMeta: {
+            used: true,
+            model: triageResult.model,
+            threshold: triageResult.threshold,
+            score: triageResult.score,
+            confidence: triageResult.confidence,
+            forced: false,
+          },
+          reason: `Relevancia académica estimada en ${Math.round((triageResult.score ?? 0) * 100)}% (umbral ${Math.round(triageResult.threshold * 100)}%). Análisis completo omitido para ahorrar tokens.`,
         });
       }
 
@@ -1070,6 +1111,15 @@ async function startServer() {
         pdfRecord: savedRecord,
         model: aiResponse.model,
         provider: aiResponse.provider,
+        triageMeta: {
+          used: triageResult.used,
+          model: 'model' in triageResult ? triageResult.model : undefined,
+          threshold: triageResult.threshold,
+          score: 'score' in triageResult ? triageResult.score : undefined,
+          confidence: 'confidence' in triageResult ? triageResult.confidence : undefined,
+          forced: Boolean(forceAnalyze),
+          fallbackReason: triageResult.fallbackReason,
+        },
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al analizar documento.';
@@ -1100,10 +1150,25 @@ async function startServer() {
             .map((n) => n.trim().slice(0, 120))
         : [];
 
+      const candidateIndices = getDecisionCandidateIndices(
+        canonicalChat.messages,
+        cleanManualAdmins
+      );
+
+      const decisionResult = await scoreChatMessagesWithDecision({
+        uid: req.authUser!.uid,
+        chatTitle: canonicalChat.name || filename || 'Curso',
+        messages: canonicalChat.messages,
+        candidateIndices,
+      });
+
       const selection = selectSignalMessagesAndFormat(canonicalChat.messages, {
         manualAdminNames: cleanManualAdmins,
         maxChars: 65_000,
         recentTailCount: 120,
+        decisionScores: decisionResult.used ? decisionResult.scores : undefined,
+        decisionThreshold: decisionResult.threshold,
+        useDecisionUnion: decisionResult.used,
       });
 
       const exportSchema: Schema = {
@@ -1207,8 +1272,20 @@ Responde íntegramente en español.\n\nMENSAJES (${selection.selectedMessages} s
           selectedMessages: selection.selectedMessages,
           adminMessagesCount: selection.adminMessagesCount,
           dateMessagesCount: selection.dateMessagesCount,
+          anchoredMessagesCount: selection.anchoredMessagesCount,
+          decisionPromotedCount: selection.decisionPromotedCount,
+          decisionOmittedCount: selection.decisionOmittedCount,
           replyChainAddedCount: selection.replyChainAddedCount,
           wasTrimmedForBudget: selection.wasTrimmedForBudget,
+        },
+        decisionScores: decisionResult.used ? decisionResult.scores : undefined,
+        decisionMeta: {
+          used: decisionResult.used,
+          model: decisionResult.model,
+          threshold: decisionResult.threshold,
+          scoredCount: decisionResult.scoredCount,
+          promotedCount: decisionResult.promotedCount,
+          fallbackReason: decisionResult.fallbackReason,
         },
         model: aiResponse.model,
         provider: aiResponse.provider,
@@ -1319,15 +1396,18 @@ Responde íntegramente en español.\n\nMENSAJES (${selection.selectedMessages} s
         return id === courseScope || (isGeneral && courseScope === 'general');
       };
 
-      const corpusBlocks: string[] = [];
+      const candidateSources: CorpusSourceCandidate[] = [];
       const searchedCourses: string[] = [];
 
       const scopedChats = chats.filter((c) => matchesCourse(c.courseId));
       for (const c of scopedChats) {
         searchedCourses.push(c.courseName);
-        corpusBlocks.push(
-          `=== CHAT: ${c.courseName} (${c.telegramTitle}, ${c.filename}, ${c.messageCount} mensajes) ===\n${c.formattedCorpus}`
-        );
+        candidateSources.push({
+          key: `chat:${c.id || c.courseId}:${candidateSources.length}`,
+          label: `${c.courseName} (${c.telegramTitle})`,
+          kind: 'chat',
+          text: `=== CHAT: ${c.courseName} (${c.telegramTitle}, ${c.filename}, ${c.messageCount} mensajes) ===\n${c.formattedCorpus}`,
+        });
       }
 
       const scopedAudios = audios.filter((a) =>
@@ -1338,7 +1418,12 @@ Responde íntegramente en español.\n\nMENSAJES (${selection.selectedMessages} s
           (a) =>
             `- [AUDIO ${a.filename} | ${a.courseName} | ${a.speaker} | ${a.recordedAt} | ${a.telegramMsgId}]: Resumen: ${a.verifiedSummary}. Puntos: ${(a.extractedPoints || []).join('; ')}.${a.transcript ? ` Transcripción literal: ${a.transcript}` : ''}`
         );
-        corpusBlocks.push(`=== NOTAS DE VOZ Y TRANSCRIPCIONES ===\n${audioLines.join('\n')}`);
+        candidateSources.push({
+          key: 'audios:all',
+          label: `Notas de voz (${scopedAudios.length})`,
+          kind: 'audio',
+          text: `=== NOTAS DE VOZ Y TRANSCRIPCIONES ===\n${audioLines.join('\n')}`,
+        });
       }
 
       const scopedPdfs = pdfs.filter((p) => matchesCourse(p.courseId, p.courseId === 'general'));
@@ -1347,12 +1432,13 @@ Responde íntegramente en español.\n\nMENSAJES (${selection.selectedMessages} s
           if (!searchedCourses.includes(p.courseName)) {
             searchedCourses.push(p.courseName);
           }
+          candidateSources.push({
+            key: `pdf:${p.id || p.filename}:${candidateSources.length}`,
+            label: `${p.title} (${p.courseName})`,
+            kind: 'pdf',
+            text: `--- PDF: ${p.title} (${p.filename}, ${p.courseName}) ---\nResumen: ${p.summary}\nFechas: ${(p.keyDeadlines || []).join('; ')}\nRequisitos: ${(p.keyRequirements || []).join('; ')}\nTexto:\n${p.extractedText}`,
+          });
         }
-        const pdfLines = scopedPdfs.map(
-          (p) =>
-            `--- PDF: ${p.title} (${p.filename}, ${p.courseName}) ---\nResumen: ${p.summary}\nFechas: ${(p.keyDeadlines || []).join('; ')}\nRequisitos: ${(p.keyRequirements || []).join('; ')}\nTexto:\n${p.extractedText}`
-        );
-        corpusBlocks.push(`=== DOCUMENTOS PDF CARGADOS ===\n${pdfLines.join('\n\n')}`);
       }
 
       // Include synced UNETI Moodle data if 'moodle' is selected, 'all' is active, or a Moodle courseId matches
@@ -1408,16 +1494,32 @@ Responde íntegramente en español.\n\nMENSAJES (${selection.selectedMessages} s
               .join('\n')}`,
           ].join('\n\n');
 
-          corpusBlocks.push(moodleBlock);
+          candidateSources.push({
+            key: 'moodle:snapshot',
+            label: 'Aula Virtual UNETI Moodle',
+            kind: 'moodle',
+            text: moodleBlock,
+          });
         }
       }
 
-      if (corpusBlocks.length === 0) {
+      if (candidateSources.length === 0) {
         return res.status(400).json({
           error:
             'No hay documentos, chats ni datos de Moodle en las fuentes seleccionadas para responder.',
         });
       }
+
+      const rankingResult = await rankCorpusSourcesWithDecision({
+        uid,
+        question: trimmedQuestion,
+        sources: candidateSources,
+      });
+
+      const sourceMap = new Map(candidateSources.map((s) => [s.key, s]));
+      const corpusBlocks = rankingResult.selectedKeys
+        .map((k) => sourceMap.get(k)?.text)
+        .filter((t): t is string => Boolean(t));
 
       const recentHistoryText = history
         .slice(-6)
@@ -1486,6 +1588,14 @@ Reglas obligatorias:
         model: aiResponse.model,
         provider: aiResponse.provider,
         searchedCourses,
+        decisionMeta: {
+          used: rankingResult.used,
+          model: rankingResult.model,
+          threshold: rankingResult.threshold,
+          totalSources: rankingResult.totalSources,
+          keptSources: rankingResult.keptSources,
+          fallbackReason: rankingResult.fallbackReason,
+        },
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Error al consultar el corpus.';

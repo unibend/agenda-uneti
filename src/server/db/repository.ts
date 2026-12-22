@@ -30,6 +30,7 @@ import { getGridFsBucket, requireDb } from './mongo.ts';
 
 export type AiProviderKind = 'gemini' | 'openai-compatible';
 export type SttProviderKind = 'gemini' | 'groq' | 'openai-compatible';
+export type DecisionModelId = 'gemini-decision-2' | 'gemini-decision-1' | '';
 
 export interface UserPreferences {
   autoConnectServer: boolean;
@@ -49,6 +50,9 @@ export interface UserConfigDocument {
   aiFallbackEnabled: boolean;
   aiFallbackModel: string;
   aiFallbackRetries: number;
+  decisionEnabled?: boolean;
+  decisionModel?: DecisionModelId;
+  decisionThreshold?: number;
   sttProvider: SttProviderKind;
   sttModel: string;
   encryptedKeys: {
@@ -76,6 +80,9 @@ export interface PublicUserConfigSummary {
   aiFallbackEnabled: boolean;
   aiFallbackModel: string;
   aiFallbackRetries: number;
+  decisionEnabled: boolean;
+  decisionModel: DecisionModelId;
+  decisionThreshold: number;
   sttProvider: SttProviderKind;
   sttModel: string;
   hasGeminiKey: boolean;
@@ -164,6 +171,19 @@ function clampRetryCount(value: unknown, fallback: number): number {
   return Math.min(5, Math.max(0, Math.round(value)));
 }
 
+function clampDecisionThresholdValue(value: unknown, fallback = 0.35): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const clamped = Math.min(0.9, Math.max(0.1, value));
+  return Math.round(clamped * 100) / 100;
+}
+
+function normalizeDecisionModelValue(value: unknown): DecisionModelId {
+  if (value === 'gemini-decision-1') return 'gemini-decision-1';
+  if (value === 'gemini-decision-2') return 'gemini-decision-2';
+  if (value === '') return '';
+  return 'gemini-decision-2';
+}
+
 function createDefaultUserConfig(uid: string, email = ''): UserConfigDocument {
   const now = new Date().toISOString();
   return {
@@ -177,6 +197,9 @@ function createDefaultUserConfig(uid: string, email = ''): UserConfigDocument {
     aiFallbackEnabled: false,
     aiFallbackModel: 'gemini-3.5-flash-lite',
     aiFallbackRetries: 1,
+    decisionEnabled: true,
+    decisionModel: 'gemini-decision-2',
+    decisionThreshold: 0.35,
     sttProvider: 'gemini',
     sttModel: 'gemini-3.5-transcribe',
     encryptedKeys: {
@@ -213,6 +236,12 @@ export function buildPublicConfigSummary(doc: UserConfigDocument): PublicUserCon
         ? doc.aiFallbackModel.trim()
         : 'gemini-3.5-flash-lite',
     aiFallbackRetries: clampRetryCount(doc.aiFallbackRetries, 1),
+    decisionEnabled: doc.decisionEnabled !== false,
+    decisionModel:
+      doc.decisionModel === undefined
+        ? 'gemini-decision-2'
+        : normalizeDecisionModelValue(doc.decisionModel),
+    decisionThreshold: clampDecisionThresholdValue(doc.decisionThreshold, 0.35),
     sttProvider: doc.sttProvider || 'gemini',
     sttModel: doc.sttModel || 'gemini-3.5-transcribe',
     hasGeminiKey: Boolean(doc.encryptedKeys?.gemini),
@@ -352,6 +381,9 @@ export interface UpdateAiSettingsInput {
   aiFallbackEnabled?: boolean;
   aiFallbackModel?: string;
   aiFallbackRetries?: number;
+  decisionEnabled?: boolean;
+  decisionModel?: DecisionModelId;
+  decisionThreshold?: number;
   sttProvider?: SttProviderKind;
   sttModel?: string;
   geminiApiKey?: string;
@@ -459,6 +491,23 @@ export async function updateUserAiConfig(
       ? clampRetryCount(input.aiFallbackRetries, 1)
       : clampRetryCount(current.aiFallbackRetries, 1);
 
+  const decisionEnabled =
+    typeof input.decisionEnabled === 'boolean'
+      ? input.decisionEnabled
+      : current.decisionEnabled !== false;
+
+  const decisionModel: DecisionModelId =
+    input.decisionModel !== undefined
+      ? normalizeDecisionModelValue(input.decisionModel)
+      : current.decisionModel === undefined
+        ? 'gemini-decision-2'
+        : normalizeDecisionModelValue(current.decisionModel);
+
+  const decisionThreshold =
+    input.decisionThreshold !== undefined
+      ? clampDecisionThresholdValue(input.decisionThreshold, 0.35)
+      : clampDecisionThresholdValue(current.decisionThreshold, 0.35);
+
   const nextEncryptedKeys = {
     gemini: input.clearGeminiKey
       ? ''
@@ -490,6 +539,9 @@ export async function updateUserAiConfig(
         aiFallbackEnabled,
         aiFallbackModel,
         aiFallbackRetries,
+        decisionEnabled,
+        decisionModel,
+        decisionThreshold,
         sttProvider,
         sttModel,
         encryptedKeys: nextEncryptedKeys,
@@ -508,6 +560,9 @@ export async function updateUserAiConfig(
     aiFallbackEnabled,
     aiFallbackModel,
     aiFallbackRetries,
+    decisionEnabled,
+    decisionModel,
+    decisionThreshold,
     sttProvider,
     sttModel,
     encryptedKeys: nextEncryptedKeys,
